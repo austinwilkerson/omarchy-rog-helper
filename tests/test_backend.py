@@ -275,4 +275,34 @@ class Validation(unittest.TestCase):
    backend.action(['theme-changed'])
    write.assert_not_called()
 
+ def test_udev_scripts_pin_reviewed_rule_bytes_and_hashes(self):
+  import hashlib
+  scripts = Path(__file__).resolve().parents[1]/'scripts'
+  button_bytes = (scripts/'70-rog-helper-button.rules').read_bytes()
+  lightbar_bytes = (scripts/'70-rog-helper-lightbar.rules').read_bytes()
+  button_sha = hashlib.sha256(button_bytes).hexdigest()
+  lightbar_sha = hashlib.sha256(lightbar_bytes).hexdigest()
+  button_sub = button_bytes.replace(b'TAG+="uaccess"', b'TAG-="uaccess"')
+  lightbar_sub = lightbar_bytes.replace(b'TAG+="uaccess"', b'TAG-="uaccess"')
+  button_sub_sha = hashlib.sha256(button_sub).hexdigest()
+  lightbar_sub_sha = hashlib.sha256(lightbar_sub).hexdigest()
+
+  install_btn = (scripts/'install-button.sh').read_text()
+  install_lb = (scripts/'install-lightbar.sh').read_text()
+  revoke = (scripts/'revoke-access.sh').read_text()
+
+  self.assertIn(button_sha, install_btn)
+  self.assertIn(button_bytes.decode().strip(), install_btn)
+  self.assertNotIn('sudo install -m 644 "$plugin_dir', install_btn)
+
+  self.assertIn(lightbar_sha, install_lb)
+  self.assertIn(lightbar_bytes.decode().strip(), install_lb)
+  self.assertNotIn('sudo install -m 644 "$plugin_dir', install_lb)
+
+  self.assertIn(button_sub_sha, revoke)
+  self.assertIn(lightbar_sub_sha, revoke)
+  self.assertIn(button_sub.decode().strip(), revoke)
+  self.assertIn(lightbar_sub.decode().strip(), revoke)
+  self.assertNotIn('$plugin_dir/scripts/$rule_name', revoke)
+
 if __name__=='__main__': unittest.main()
