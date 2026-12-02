@@ -3,13 +3,12 @@
 set -euo pipefail
 plugin_dir="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 shell_dir="${OMARCHY_PATH:-/usr/share/omarchy}/shell"
-mkdir -p "$plugin_dir/work"
-check_dir="$(mktemp -d "$plugin_dir/work/qml-check-XXXXXX")"
+check_dir="$(mktemp -d "${TMPDIR:-/tmp}/rog-helper-qml-check-XXXXXX")"
 trap 'rm -rf -- "$check_dir"' EXIT
 ln -s "$shell_dir/Commons" "$check_dir/Commons"
 ln -s "$shell_dir/Ui" "$check_dir/Ui"
 mkdir -p "$check_dir/Plugin"
-cp "$plugin_dir/Panel.qml" "$plugin_dir/ColorPicker.qml" "$plugin_dir/LedColorControl.qml" "$check_dir/Plugin/"
+cp "$plugin_dir/Panel.qml" "$plugin_dir/PowerService.qml" "$plugin_dir/ColorPicker.qml" "$plugin_dir/LedColorControl.qml" "$check_dir/Plugin/"
 cp -r "$plugin_dir/i18n" "$check_dir/Plugin/"
 cat > "$check_dir/Plugin/backend.py" <<'PY'
 import json
@@ -59,6 +58,10 @@ ShellRoot {
     Plugin.Panel {
         id: panel
         onReportChanged: if (report.value === "old") throw new Error("Pre-action status leaked")
+    }
+    Plugin.PowerService {
+        id: powerService
+        autoRefresh: false
     }
     Timer {
         property int step: 0
@@ -142,10 +145,17 @@ ShellRoot {
             if (applied.length !== 2) throw new Error("Invalid or disabled color action")
             picker.sync(Qt.color("#00ff00"))
             if (Math.abs(picker.hue - 1/3) > .01 || String(picker.selectedColor) !== "#00ff00") throw new Error("Picker color mismatch")
+            picker.sync(Qt.color("#ffffff"))
+            if (Math.abs(picker.hue - 1/3) > .01) throw new Error("Achromatic color reset picker hue")
+            picker.sync(Qt.color("#00ff00"))
             picker.select(100,50)
             if (pickerCommits !== 0) throw new Error("Picker committed before release")
             picker.commit()
             if (pickerCommits !== 1) throw new Error("Picker release did not commit")
+            if (panel.sensorLabel("cpu_fan") !== "CPU Fan" || panel.sensorLabel("Tctl") !== "CPU" || panel.sensorLabel("edge") !== "GPU")
+                throw new Error("Sensor label translation failed")
+            if (powerService.autoRefresh !== false || powerService.syncQueued !== false)
+                throw new Error("PowerService initial state mismatch")
             var palette = Object.assign({}, Commons.Color.shellValues)
             palette["popups.text"] = "#123456"
             Commons.Color.shellValues = palette
@@ -201,7 +211,8 @@ ShellRoot {
     }
 }
 QML
-timeout 15 quickshell -p "$check_dir" --no-duplicate > "$check_dir/check.log" 2>&1 || { cat "$check_dir/check.log"; exit 1; }
+mkdir -p "$check_dir/state"
+XDG_STATE_HOME="$check_dir/state" timeout 15 quickshell -p "$check_dir" --no-duplicate > "$check_dir/check.log" 2>&1 || { cat "$check_dir/check.log"; exit 1; }
 cat "$check_dir/check.log"
 rg -q 'ROG_COLOR_PICKER_AND_ZONE_ROUTING_OK' "$check_dir/check.log"
 rg -q 'ROG_THEME_DIRECTORY_SWAP_OK' "$check_dir/check.log"

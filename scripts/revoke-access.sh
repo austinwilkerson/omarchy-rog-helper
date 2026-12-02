@@ -19,24 +19,37 @@ sudo udevadm settle
 sudo rm -f "/run/udev/rules.d/$rule_name"
 sudo udevadm control --reload-rules
 # Removing the tag does not remove an ACL already installed on the device node.
-task_user_uid="$(id -u)"
-while IFS= read -r device_node; do
-    [[ -n "$device_node" ]] || continue
-    sudo setfacl -x "u:$task_user_uid" "$device_node"
-done < <(python3 - "$component" <<'PYTHON'
-import glob,sys
+if command -v setfacl >/dev/null; then
+    task_user_uid="$(id -u)"
+    while IFS= read -r device_node; do
+        [[ -n "$device_node" ]] || continue
+        sudo setfacl -x "u:$task_user_uid" "$device_node" || true
+    done < <(python3 -B - "$component" <<'PYTHON'
+import glob, sys
 from pathlib import Path
-if 'GZ302EA' not in Path('/sys/class/dmi/id/product_name').read_text():
+try:
+    product = Path('/sys/class/dmi/id/product_name').read_text()
+except OSError:
     raise SystemExit(0)
-if sys.argv[1]=='button':
+if 'GZ302EA' not in product:
+    raise SystemExit(0)
+if sys.argv[1] == 'button':
     for name in glob.glob('/sys/class/input/event*/device/name'):
-        if Path(name).read_text().strip()=='Asus WMI hotkeys':
-            print('/dev/input/'+Path(name).parents[1].name)
+        try:
+            if Path(name).read_text().strip() == 'Asus WMI hotkeys':
+                print('/dev/input/' + Path(name).parents[1].name)
+        except OSError:
+            continue
 else:
     for node in glob.glob('/sys/class/hidraw/hidraw*'):
-        try: info=Path(node+'/device/uevent').read_text()
-        except OSError: continue
+        try:
+            info = Path(node + '/device/uevent').read_text()
+        except OSError:
+            continue
         if 'HID_ID=0003:00000B05:000018C6' in info:
-            print('/dev/'+Path(node).name)
+            print('/dev/' + Path(node).name)
 PYTHON
-)
+    )
+else
+    echo 'Note: setfacl not found; existing device ACLs will clear on next reboot or replug.' >&2
+fi

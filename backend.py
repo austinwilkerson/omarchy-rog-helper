@@ -7,7 +7,6 @@ import html
 import json
 import os
 import shutil
-import tempfile
 import fcntl
 import re
 import selectors
@@ -23,13 +22,25 @@ DEST = 'xyz.ljones.Asusd'
 IFACE = 'xyz.ljones.Aura'
 PLATFORM = 'xyz.ljones.Platform'
 MODES = {0: 'Static', 1: 'Breathe', 10: 'Pulse'}
+CONFIG_HOME = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')
+STATE_HOME = Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state')
 STATE_DIR = power_state.STATE_DIR
 LIGHTBAR_STATE = STATE_DIR / 'lightbar.json'
-THEME_COLORS = Path.home()/'.local/state/omarchy/current/theme/colors.toml'
-THEME_HOOK = Path.home()/'.config/omarchy/hooks/theme-set.d/90-rog-helper-theme.sh'
+THEME_COLORS = STATE_HOME / 'omarchy/current/theme/colors.toml'
+THEME_HOOK = CONFIG_HOME / 'omarchy/hooks/theme-set.d/90-rog-helper-theme.sh'
+THEME_HOOK_MARKER = '# managed-by: rog-helper'
+LEGACY_THEME_HOOK_HEADER = (
+    '#!/usr/bin/env bash\n'
+    "# Omarchy invokes theme-set hooks after applying the theme's keyboard RGB.\n"
+)
 THEME_ROLES = {'accent': ('accent', 'color4'), 'foreground': ('foreground', 'color7'),
                'urgent': ('red', 'color1')}
 Z13_MODES = {0:'static',1:'breathe',2:'cycle',3:'rainbow'}
+HWMON_DIR = Path('/sys/class/hwmon')
+SENSOR_DRIVERS = frozenset({
+    'asus', 'asus_custom_fan_curve', 'asus-ec-sensors',
+    'k10temp', 'coretemp', 'amdgpu', 'i915', 'xe', 'nouveau',
+})
 
 
 def z13_binary():
@@ -60,7 +71,7 @@ def apply_lightbar(kind,value):
     if 'GZ302EA' not in (read('/sys/class/dmi/id/product_name') or ''):
         raise ValueError('z13ctl fallback is verified only for GZ302EA')
     STATE_DIR.mkdir(parents=True,exist_ok=True,mode=0o700)
-    with (STATE_DIR/'lightbar.lock').open('w') as lock:
+    with (STATE_DIR/'lightbar.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         state=lightbar_saved()
         if kind=='brightness':
@@ -79,12 +90,7 @@ def apply_lightbar(kind,value):
         else:
             run(binary,'--device','lightbar','apply','--mode',Z13_MODES[state['mode']],
                 '--color',state['color'][1:],'--brightness',['off','low','medium','high'][state['brightness']])
-        fd,tmp=tempfile.mkstemp(dir=STATE_DIR,prefix='.lightbar-')
-        try:
-            with os.fdopen(fd,'w') as out: json.dump(state,out)
-            os.replace(tmp,LIGHTBAR_STATE)
-        finally:
-            if os.path.exists(tmp): os.unlink(tmp)
+        fnlock.atomic_write(LIGHTBAR_STATE, json.dumps(state))
 
 
 
@@ -134,6 +140,23 @@ def clipboard_color():
     return None
 
 
+def _valid_rgb(rgb):
+    return (
+        isinstance(rgb, (list, tuple))
+        and len(rgb) == 3
+        and all(isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= 255 for c in rgb)
+    )
+
+
+def _valid_led_mode_data(effect):
+    return (
+        isinstance(effect, (list, tuple))
+        and len(effect) >= 6
+        and _valid_rgb(effect[2])
+        and _valid_rgb(effect[3])
+    )
+
+
 def aura_devices():
     tree = run('busctl', '--system', '--list', 'tree', DEST)
     devices = []
@@ -144,13 +167,15 @@ def aura_devices():
                              path, 'org.freedesktop.DBus.Properties', 'GetAll', 's', IFACE))
         props = {k: v['data'] for k, v in raw['data'][0].items()}
         typ = props.get('DeviceType')
+        effect = props.get('LedModeData')
+        color = '#%02x%02x%02x' % tuple(effect[2]) if _valid_led_mode_data(effect) else '#4488ff'
         # asusd 6.4: LaptopKeyboard=0, LaptopLightbar=1. Others keep their identity.
         devices.append(dict(path=path, name={0:'Keyboard',1:'Lightbar'}.get(typ, 'Aura device'),
                             brightness=props.get('Brightness'),
                             brightnessLevels=props.get('SupportedBrightness', []),
                             modes=[dict(value=k,label=MODES[k]) for k in props.get('SupportedBasicModes',[]) if k in MODES],
-                            effect=props.get('LedModeData'), mode=props.get('LedMode'),
-                            color='#%02x%02x%02x' % tuple(props['LedModeData'][2])))
+                            effect=effect, mode=props.get('LedMode'),
+                            color=color))
     if 'GZ302EA' in (read('/sys/class/dmi/id/product_name') or ''):
         devices=[d for d in devices if d['name']!='Lightbar']
         devices.append(lightbar_device())
@@ -159,17 +184,21 @@ def aura_devices():
 
 def sensors():
     values=[]
-    for hw in glob.glob('/sys/class/hwmon/hwmon*'):
-        name=read(hw+'/name')
-        if name not in ('asus','asus_custom_fan_curve','k10temp','amdgpu'):
+    for hw in sorted(HWMON_DIR.glob('hwmon*')):
+        name=read(hw/'name')
+        if name not in SENSOR_DRIVERS:
             continue
-        for f in sorted(glob.glob(hw+'/fan*_input')+glob.glob(hw+'/temp*_input')):
-            val=read(f)
-            if val is None:
+        for f in sorted(hw.glob('fan*_input'))+sorted(hw.glob('temp*_input')):
+            try:
+                val=read(f)
+                if val is None:
+                    continue
+                raw_num=int(val)
+            except (ValueError,OSError):
                 continue
-            istemp=Path(f).name.startswith('temp')
-            label=read(f.replace('_input','_label')) or (name+' '+Path(f).name.split('_')[0])
-            values.append(dict(label=label,value=round(int(val)/1000,1) if istemp else int(val),unit='°C' if istemp else 'RPM'))
+            istemp=f.name.startswith('temp')
+            label=read(f.with_name(f.name.replace('_input','_label'))) or (name+' '+f.name.split('_')[0])
+            values.append(dict(label=label,value=round(raw_num/1000,1) if istemp else raw_num,unit='°C' if istemp else 'RPM'))
     return values
 
 
@@ -260,16 +289,38 @@ def theme_role_color(role):
     return color.lower()
 
 
+def is_managed_theme_hook(text):
+    return (
+        any(line.strip() == THEME_HOOK_MARKER for line in text.splitlines())
+        or (text.startswith(LEGACY_THEME_HOOK_HEADER)
+            and 'omarchy/plugins/rog-helper/backend.py' in text)
+    )
+
+
 def install_theme_hook():
     script = Path(__file__).resolve().parent/'scripts'/THEME_HOOK.name
-    if THEME_HOOK.is_symlink() or (THEME_HOOK.exists() and THEME_HOOK.read_bytes() != script.read_bytes()):
+    desired = script.read_text()
+    if THEME_HOOK.is_symlink():
         raise ValueError('A different ROG Helper theme hook already exists')
-    if not THEME_HOOK.exists():
-        run('omarchy', 'hook', 'install', 'theme-set', str(script))
+    if THEME_HOOK.exists():
+        try:
+            existing = THEME_HOOK.read_text()
+        except UnicodeDecodeError as e:
+            raise ValueError('A different ROG Helper theme hook already exists') from e
+        if existing == desired:
+            return
+        if not is_managed_theme_hook(existing):
+            raise ValueError('A different ROG Helper theme hook already exists')
+        fnlock.atomic_write(THEME_HOOK, desired, mode=0o755)
+        return
+    run('omarchy', 'hook', 'install', 'theme-set', str(script))
 
 
 def apply_aura_effect(device, kind, value):
-    effect = list(device['effect'])
+    raw_effect = device.get('effect')
+    if not _valid_led_mode_data(raw_effect):
+        raise ValueError('Unsupported Aura effect payload')
+    effect = list(raw_effect)
     if kind == 'mode':
         mode = int(value)
         if mode not in [x['value'] for x in device['modes']]:
@@ -307,6 +358,13 @@ def refresh_keyboard_theme():
         apply_aura_effect(keyboards[0], 'color', theme_role_color(role))
 
 
+def charge_limit_available():
+    return any(
+        read(battery / 'type') == 'Battery' and read(battery / 'charge_control_end_threshold') is not None
+        for battery in power_state.POWER_SUPPLY.glob('BAT*')
+    )
+
+
 def action(args):
     kind,*values=args
     if kind=='fnlock' and len(values)==1:
@@ -324,12 +382,12 @@ def action(args):
     elif kind=='refresh-sync' and not values:
         power_state.sync_refresh()
     elif kind=='profile' and len(values)==1:
-        if values[0] not in status()['power']['profiles']: raise ValueError('Unsupported power profile')
+        if values[0] not in profiles()['profiles']: raise ValueError('Unsupported power profile')
         run('powerprofilesctl','set',values[0])
     elif kind=='charge' and len(values)==1:
         value=int(values[0])
         if value not in (60,80,100): raise ValueError('Choose 60, 80 or 100 percent')
-        if not any(x['limit'] is not None for x in status()['batteries']): raise ValueError('Charge limit unavailable')
+        if not charge_limit_available(): raise ValueError('Charge limit unavailable')
         run('asusctl','battery','limit',str(value))
     elif kind in ('brightness','mode','color') and len(values)==2:
         path,value=values
@@ -373,10 +431,15 @@ def fnlock_hotkey(key):
             run('powerprofilesctl', 'set', target)
             return 'Power profile: ' + target
         if key == 'airplane':
-            radios = json.loads(run('rfkill', '--json'))['rfkilldevices']
-            if not radios:
+            raw = run('rfkill', '--json')
+            try:
+                payload = json.loads(raw) if raw else {}
+            except ValueError as e:
+                raise RuntimeError('Could not read wireless radio state.') from e
+            radios = payload.get('rfkilldevices') if isinstance(payload, dict) else None
+            if not isinstance(radios, list) or not radios:
                 raise RuntimeError('No wireless radios are available.')
-            block = any(radio['soft'] == 'unblocked' for radio in radios)
+            block = any(isinstance(radio, dict) and radio.get('soft') == 'unblocked' for radio in radios)
             run('rfkill', 'block' if block else 'unblock', 'all')
             return 'Airplane mode on' if block else 'Airplane mode off'
         raise ValueError('Unknown Fn Lock hotkey')
@@ -384,7 +447,7 @@ def fnlock_hotkey(key):
 
 def notify(message):
     try:
-        subprocess.run(['notify-send', 'ROG Helper', html.escape(message)], timeout=2, check=False)
+        subprocess.run(['notify-send', 'ROG Helper', html.escape(message, quote=False)], timeout=2, check=False)
     except (OSError, subprocess.TimeoutExpired):
         pass
 

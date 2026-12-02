@@ -92,7 +92,9 @@ class SetupChecks(unittest.TestCase):
             baseline_key = next(line for line in baseline.splitlines() if "key " + name in line)
             self.assertIn(baseline_key, media)
         self.assertIn("German (no dead keys)" + fnlock.KEYMAP_SUFFIX, media)
-        self.assertIn("key <FK06> { [ Print ] };", media)
-        self.assertIn("key <FK09> { [ XF86Display ] };", media)
-        self.assertIn("key <FK11> { [ XF86KbdLightOnOff ] };", media)
-        self.assertIn("key <FK12> { [ XF86RFKill ] };", media)
+        for idx, (key, symbol) in enumerate(setup.SYMBOLS.items(), start=1):
+            expected = (
+                f'key <{key}> {{ type= "CTRL+ALT", symbols[1]= '
+                f'[ {symbol}, {symbol}, {symbol}, {symbol}, XF86Switch_VT_{idx} ] }};'
+            )
+            self.assertIn(expected, media)

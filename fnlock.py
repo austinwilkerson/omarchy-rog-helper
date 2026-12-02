@@ -89,7 +89,7 @@ def check_applied(value, *, require_keyboard=False):
     return bool(keyboards)
 
 
-def atomic_write(path, value):
+def atomic_write(path, value, mode=None):
     if path.is_symlink():
         raise RuntimeError(f"Review the symbolic link at {path} before proceeding.")
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
@@ -98,7 +98,9 @@ def atomic_write(path, value):
             stream.write(value)
             stream.flush()
             os.fsync(stream.fileno())
-            if path.exists():
+            if mode is not None:
+                temporary.chmod(mode)
+            elif path.exists():
                 temporary.chmod(path.stat().st_mode & 0o777)
             temporary.replace(path)
         finally:

@@ -11,7 +11,7 @@ Column {
     property real brightness: value.hsvValue
     readonly property color selectedColor: Qt.hsva(hue, saturation, brightness, 1)
     onValueChanged: {
-        hue = value.hsvHue < 0 ? 0 : value.hsvHue
+        if (value.hsvHue >= 0) hue = value.hsvHue
         saturation = value.hsvSaturation
         brightness = value.hsvValue
     }
@@ -19,7 +19,7 @@ Column {
     signal editingStarted()
     signal picked(string color)
     function sync(color) {
-        hue = color.hsvHue < 0 ? 0 : color.hsvHue
+        if (color.hsvHue >= 0) hue = color.hsvHue
         saturation = color.hsvSaturation
         brightness = color.hsvValue
     }
@@ -33,7 +33,34 @@ Column {
         id: square
         width: parent.width
         height: Commons.Style.space(130)
+        clip: true
         color: Qt.hsva(root.hue, 1, 1, 1)
+        activeFocusOnTab: true
+        Keys.onPressed: event => {
+            var step = (event.modifiers & Qt.ShiftModifier) ? 0.01 : 0.05
+            var key = Commons.Util.readingKey(event)
+            if (key === Qt.Key_Left) {
+                root.editingStarted()
+                root.saturation = Math.max(0, root.saturation - step)
+                root.commit()
+                event.accepted = true
+            } else if (key === Qt.Key_Right) {
+                root.editingStarted()
+                root.saturation = Math.min(1, root.saturation + step)
+                root.commit()
+                event.accepted = true
+            } else if (event.key === Qt.Key_Up) {
+                root.editingStarted()
+                root.brightness = Math.min(1, root.brightness + step)
+                root.commit()
+                event.accepted = true
+            } else if (event.key === Qt.Key_Down) {
+                root.editingStarted()
+                root.brightness = Math.max(0, root.brightness - step)
+                root.commit()
+                event.accepted = true
+            }
+        }
         Rectangle {
             anchors.fill: parent
             rotation: 0
@@ -53,8 +80,27 @@ Column {
         Rectangle {
             x: root.saturation * square.width - width / 2
             y: (1 - root.brightness) * square.height - height / 2
-            width: 12; height: 12; radius: 6
-            color: "transparent"; border.color: "white"; border.width: 2
+            width: Commons.Style.space(14)
+            height: width
+            radius: width / 2
+            color: "transparent"
+            border.color: "#000000"
+            border.width: 2
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: 2
+                radius: width / 2
+                color: "transparent"
+                border.color: "#ffffff"
+                border.width: 2
+            }
+        }
+        Rectangle {
+            anchors.fill: parent
+            visible: square.activeFocus
+            color: "transparent"
+            border.color: Commons.Color.accent
+            border.width: 2
         }
         MouseArea {
             id: squareMouse

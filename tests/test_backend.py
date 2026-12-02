@@ -58,10 +58,165 @@ class Validation(unittest.TestCase):
    backend.action(['mode','/test','1'])
    write.assert_called_once_with('/test','LedModeData','(uu(yyy)(yyy)ss)',1,0,1,2,3,4,5,6,'Med','Right')
  def test_reject_bad_charge_and_profile(self):
-  with patch.object(backend,'status',return_value={'power':{'profiles':['balanced']}}),patch.object(backend,'run') as run:
-   with self.assertRaises(ValueError): backend.action(['profile','turbo'])
-   with self.assertRaises(ValueError): backend.action(['charge','101'])
-   run.assert_not_called()
+  with tempfile.TemporaryDirectory() as tmp:
+   bat = Path(tmp)/'BAT0'
+   bat.mkdir()
+   (bat/'type').write_text('Battery\n')
+   (bat/'charge_control_end_threshold').write_text('80\n')
+   with patch.object(backend,'status',side_effect=AssertionError('status() should not be called')), \
+        patch.object(backend,'profiles',return_value={'profiles':['balanced'],'profile':'balanced'}), \
+        patch.object(backend.power_state,'POWER_SUPPLY',Path(tmp)), \
+        patch.object(backend,'run') as run:
+    with self.assertRaises(ValueError): backend.action(['profile','turbo'])
+    with self.assertRaises(ValueError): backend.action(['charge','101'])
+    run.assert_not_called()
+    backend.action(['profile','balanced'])
+    backend.action(['charge','80'])
+    self.assertEqual(run.call_args_list[0].args, ('powerprofilesctl','set','balanced'))
+    self.assertEqual(run.call_args_list[1].args, ('asusctl','battery','limit','80'))
+
+ def test_charge_requires_available_threshold_without_calling_status(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   with patch.object(backend,'status',side_effect=AssertionError('status() should not be called')), \
+        patch.object(backend.power_state,'POWER_SUPPLY',Path(tmp)), \
+        patch.object(backend,'run') as run:
+    with self.assertRaisesRegex(ValueError, 'Charge limit unavailable'):
+     backend.action(['charge','80'])
+    run.assert_not_called()
+
+ def test_install_theme_hook_upgrades_managed_and_refuses_unrelated(self):
+  script = Path(backend.__file__).resolve().parent/'scripts'/'90-rog-helper-theme.sh'
+  desired = script.read_text()
+  with tempfile.TemporaryDirectory() as tmp:
+   hook = Path(tmp)/'90-rog-helper-theme.sh'
+   with patch.object(backend, 'THEME_HOOK', hook):
+    # 1. Missing hook invokes omarchy hook install
+    with patch.object(backend, 'run') as run:
+     backend.install_theme_hook()
+     run.assert_called_once_with('omarchy', 'hook', 'install', 'theme-set', str(script))
+
+    # 2. Managed hook with older body upgrades atomically in place
+    hook.write_text('#!/usr/bin/env bash\n# managed-by: rog-helper\necho old\n')
+    with patch.object(backend, 'run') as run:
+     backend.install_theme_hook()
+     run.assert_not_called()
+    self.assertEqual(hook.read_text(), desired)
+    self.assertEqual(hook.stat().st_mode & 0o777, 0o755)
+
+    # 3. Legacy v0.3.x managed hook upgrades cleanly
+    hook.write_text(
+        '#!/usr/bin/env bash\n'
+        "# Omarchy invokes theme-set hooks after applying the theme's keyboard RGB.\n"
+        'backend="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/rog-helper/backend.py"\n'
+    )
+    with patch.object(backend, 'run') as run:
+     backend.install_theme_hook()
+     run.assert_not_called()
+    self.assertEqual(hook.read_text(), desired)
+
+    # 4. Unrelated user-written hook is refused and preserved
+    custom = '#!/usr/bin/env bash\necho custom user hook\n'
+    hook.write_text(custom)
+    with patch.object(backend, 'run') as run:
+     with self.assertRaisesRegex(ValueError, 'different ROG Helper theme hook'):
+      backend.install_theme_hook()
+     run.assert_not_called()
+    self.assertEqual(hook.read_text(), custom)
+
+    # 5. Symlink is refused
+    target = Path(tmp)/'other.sh'
+    target.write_text(desired)
+    hook.unlink()
+    hook.symlink_to(target)
+    with self.assertRaisesRegex(ValueError, 'different ROG Helper theme hook'):
+     backend.install_theme_hook()
+
+ def test_remove_theme_hook_script_safety_and_idempotence(self):
+  remover = Path(backend.__file__).resolve().parent/'scripts'/'remove-theme-hook.sh'
+  with tempfile.TemporaryDirectory() as tmp:
+   env = dict(os.environ, XDG_CONFIG_HOME=tmp)
+   hook = Path(tmp)/'omarchy/hooks/theme-set.d/90-rog-helper-theme.sh'
+   # Missing hook is idempotent no-op
+   self.assertEqual(subprocess.run(['bash', str(remover)], env=env, capture_output=True).returncode, 0)
+   # Managed hook is removed
+   hook.parent.mkdir(parents=True)
+   hook.write_text('#!/usr/bin/env bash\n# managed-by: rog-helper\n')
+   self.assertEqual(subprocess.run(['bash', str(remover)], env=env, capture_output=True).returncode, 0)
+   self.assertFalse(hook.exists())
+   # Unmanaged user hook is refused and preserved
+   hook.write_text('#!/usr/bin/env bash\necho keep me\n')
+   res = subprocess.run(['bash', str(remover)], env=env, capture_output=True, text=True)
+   self.assertNotEqual(res.returncode, 0)
+   self.assertTrue(hook.exists())
+
+ def test_sensors_supports_intel_and_skips_malformed_files(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   hwmon = Path(tmp)
+   intel = hwmon/'hwmon0'
+   intel.mkdir()
+   (intel/'name').write_text('coretemp\n')
+   (intel/'temp1_label').write_text('Package id 0\n')
+   (intel/'temp1_input').write_text('51500\n')
+   (intel/'temp2_label').write_text('Core 0\n')
+   (intel/'temp2_input').write_text('not-a-number\n')
+   ec = hwmon/'hwmon1'
+   ec.mkdir()
+   (ec/'name').write_text('asus-ec-sensors\n')
+   (ec/'fan1_label').write_text('cpu_fan\n')
+   (ec/'fan1_input').write_text('2400\n')
+   ignored = hwmon/'hwmon2'
+   ignored.mkdir()
+   (ignored/'name').write_text('iwlwifi_1\n')
+   (ignored/'temp1_input').write_text('40000\n')
+   with patch.object(backend, 'HWMON_DIR', hwmon):
+    readings = backend.sensors()
+   self.assertEqual(readings, [
+       {'label': 'Package id 0', 'value': 51.5, 'unit': '°C'},
+       {'label': 'cpu_fan', 'value': 2400, 'unit': 'RPM'},
+   ])
+
+ def test_fnlock_hotkey_profile_and_airplane_and_malformed_rfkill(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   setup_file = Path(tmp)/'setup.json'
+   setup_file.write_text('{}')
+   with patch.object(backend.fnlock, 'supported', return_value=True), \
+        patch.object(backend.fnlock, 'SETUP', setup_file), \
+        patch.object(backend.fnlock, 'STATE', Path(tmp)), \
+        patch.object(backend.fnlock, 'check_setup'), \
+        patch.object(backend.fnlock, 'check_applied'):
+    # Profile cycling
+    with patch.object(backend, 'profiles', return_value={'profiles': ['power-saver', 'balanced', 'performance'], 'profile': 'balanced'}), \
+         patch.object(backend, 'run') as run:
+     self.assertEqual(backend.fnlock_hotkey('profile'), 'Power profile: performance')
+     run.assert_called_once_with('powerprofilesctl', 'set', 'performance')
+    # Airplane toggle block then unblock
+    with patch.object(backend, 'run', side_effect=['{"rfkilldevices":[{"soft":"unblocked"}]}', '']) as run:
+     self.assertEqual(backend.fnlock_hotkey('airplane'), 'Airplane mode on')
+     self.assertEqual(run.call_args_list[1].args, ('rfkill', 'block', 'all'))
+    with patch.object(backend, 'run', side_effect=['{"rfkilldevices":[{"soft":"blocked"}]}', '']) as run:
+     self.assertEqual(backend.fnlock_hotkey('airplane'), 'Airplane mode off')
+     self.assertEqual(run.call_args_list[1].args, ('rfkill', 'unblock', 'all'))
+    # Empty or malformed rfkill output raises RuntimeError cleanly
+    for bad in ('', '{}', '{"rfkilldevices":[]}', 'not-json'):
+     with patch.object(backend, 'run', return_value=bad):
+      with self.assertRaises(RuntimeError):
+       backend.fnlock_hotkey('airplane')
+
+ def test_notify_preserves_apostrophes_and_escapes_markup(self):
+  with patch.object(backend.subprocess, 'run') as run:
+   backend.notify("Can't apply <img src=x> & more")
+   run.assert_called_once_with(
+       ['notify-send', 'ROG Helper', "Can't apply &lt;img src=x&gt; &amp; more"],
+       timeout=2, check=False,
+   )
+
+ def test_malformed_led_mode_data_is_guarded(self):
+  bad_dev = {'path': '/test', 'modes': [{'value': 0}], 'effect': [0, 0]}
+  with patch.object(backend, 'aura_devices', return_value=[bad_dev]), \
+       patch.object(backend, 'set_property') as write:
+   with self.assertRaisesRegex(ValueError, 'Unsupported Aura effect payload'):
+    backend.action(['color', '/test', '#112233'])
+   write.assert_not_called()
  def test_missing_backends_still_produces_status(self):
   with patch.object(backend,'run',side_effect=FileNotFoundError('missing')),patch.object(backend,'sensors',return_value=[]):
    state=backend.status()

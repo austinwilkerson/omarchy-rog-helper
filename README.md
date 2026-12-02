@@ -201,12 +201,13 @@ the plugin:
 ~/.config/omarchy/plugins/rog-helper/scripts/remove-fnlock.sh
 ~/.config/omarchy/plugins/rog-helper/scripts/remove-button.sh
 ~/.config/omarchy/plugins/rog-helper/scripts/remove-lightbar.sh
+~/.config/omarchy/plugins/rog-helper/scripts/remove-theme-hook.sh
 omarchy plugin remove rog-helper
 ```
 
-If you used keyboard theme following, remove its user hook with
-`rm ~/.config/omarchy/hooks/theme-set.d/90-rog-helper-theme.sh`. The saved role
-is under `$XDG_STATE_HOME/rog-helper/keyboard-theme-role` (usually
+`remove-theme-hook.sh` safely removes the user theme hook only if it is managed
+by ROG Helper (and is a no-op if the hook was never installed). The saved theme
+role is under `$XDG_STATE_HOME/rog-helper/keyboard-theme-role` (usually
 `~/.local/state/rog-helper/keyboard-theme-role`).
 
 The Fn Lock remover restores the prior Hyprland input rules and shortcut.

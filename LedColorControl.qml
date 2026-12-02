@@ -12,7 +12,7 @@ Column {
     property string fontFamily: Commons.Style.font.family
     property string mode: "custom"
     property string gestureTarget: ""
-    property string themeRoot: Quickshell.env("HOME") + "/.local/state/omarchy/current"
+    property string themeRoot: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy/current"
     property var themePalette: ({})
     property string themeKeyboardColor: ""
     property bool followKeyboardTheme: false
@@ -232,17 +232,50 @@ Column {
         spacing: Commons.Style.space(8)
         Repeater {
             model: root.swatches
-            Rectangle {
+            Item {
+                id: swatch
                 required property string modelData
+                readonly property bool selected: root.shownColor === modelData
                 width: (parent.width - parent.spacing * 6) / 7
                 height: width
-                radius: width / 2
-                color: modelData
-                border.width: root.shownColor === modelData ? 2 : 0
-                border.color: root.fg
                 activeFocusOnTab: true
-                Keys.onSpacePressed: root.choose(modelData)
-                Keys.onReturnPressed: root.choose(modelData)
+                Keys.onSpacePressed: event => { root.choose(modelData); event.accepted = true }
+                Keys.onReturnPressed: event => { root.choose(modelData); event.accepted = true }
+                Keys.onEnterPressed: event => { root.choose(modelData); event.accepted = true }
+                Rectangle {
+                    anchors.fill: parent
+                    radius: width / 2
+                    color: modelData
+                    border.width: swatch.activeFocus ? 2 : 1
+                    border.color: swatch.activeFocus ? Commons.Color.accent : Qt.rgba(0, 0, 0, 0.28)
+                }
+                Rectangle {
+                    visible: swatch.selected
+                    anchors.centerIn: parent
+                    width: Math.max(8, parent.width - Commons.Style.space(6))
+                    height: width
+                    radius: width / 2
+                    color: "transparent"
+                    border.width: 2
+                    border.color: "#000000"
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.margins: 2
+                        radius: width / 2
+                        color: "transparent"
+                        border.width: 2
+                        border.color: "#ffffff"
+                    }
+                }
+                Rectangle {
+                    visible: swatch.activeFocus
+                    anchors.fill: parent
+                    anchors.margins: 2
+                    radius: width / 2
+                    color: "transparent"
+                    border.width: 1
+                    border.color: Commons.Color.popups.background
+                }
                 TapHandler { onTapped: root.choose(modelData) }
                 HoverHandler { cursorShape: Qt.PointingHandCursor }
             }

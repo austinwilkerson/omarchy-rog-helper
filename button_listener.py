@@ -43,12 +43,18 @@ def listen(path):
 
 
 def main():
-    model=Path('/sys/class/dmi/id/product_name').read_text().strip()
+    try:
+        model=Path('/sys/class/dmi/id/product_name').read_text().strip()
+    except OSError:
+        model=''
     if 'GZ302EA' not in model:
         raise SystemExit('Side-button mapping is verified only on GZ302EA; refusing guessed mapping')
     while True:
         for name in glob.glob('/sys/class/input/event*/device/name'):
-            if Path(name).read_text().strip()!='Asus WMI hotkeys': continue
+            try:
+                if Path(name).read_text().strip()!='Asus WMI hotkeys': continue
+            except OSError:
+                continue
             path='/dev/input/'+Path(name).parents[1].name
             try: listen(path)
             except PermissionError:

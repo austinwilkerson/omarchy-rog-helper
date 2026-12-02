@@ -9,15 +9,20 @@ import qs.Ui
 Panel {
     id: root
     moduleName: "rog-helper"
-    ipcTarget: "rog-helper"
     manageIpc: false
     implicitWidth: button.implicitWidth
     implicitHeight: button.implicitHeight
     property var report: ({devices: [], power: {profiles: []}, sensors: [], batteries: [], errors: []})
-    property string actionError: ""
-    property string statusError: ""
+    property string actionErrorText: ""
+    property string actionErrorKey: ""
+    readonly property string actionError: actionErrorText || (actionErrorKey ? strings.t(actionErrorKey) : "")
+    property string statusErrorText: ""
+    property string statusErrorKey: ""
+    readonly property string statusError: statusErrorText || (statusErrorKey ? strings.t(statusErrorKey) : "")
     readonly property string error: actionError || statusError
-    property string notice: ""
+    property string noticeText: ""
+    property string noticeKey: ""
+    readonly property string notice: noticeText || (noticeKey ? strings.t(noticeKey) : "")
     property int zone: 0
     property string page: "Lights"
     property string requestPhase: "idle"
@@ -31,6 +36,32 @@ Panel {
     readonly property string family: bar ? bar.fontFamily : Commons.Style.font.family
     Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
+    function clearNotice() {
+        noticeTimer.stop()
+        noticeText = ""
+        noticeKey = ""
+    }
+    function setNotice(text, key) {
+        noticeText = text || ""
+        noticeKey = text ? "" : (key || "")
+        if (noticeText || noticeKey) noticeTimer.restart()
+        else noticeTimer.stop()
+    }
+    function translateOrFallback(prefix, value) {
+        var key = prefix + value
+        var translated = strings.t(key)
+        return translated !== key ? translated : String(value)
+    }
+    function zoneLabel(name) { return translateOrFallback("zone.", name) }
+    function modeLabel(label) { return translateOrFallback("mode.", label) }
+    function profileLabel(name) { return translateOrFallback("profile.", name) }
+    function sensorLabel(raw) { return translateOrFallback("sensor.", raw) }
+    function brightnessLabel(level) {
+        var key = "brightness." + level
+        var translated = strings.t(key)
+        return translated !== key ? translated : Commons.I18n.formatNumber(level, 0)
+    }
+
     function request(phase, args) {
         requestPhase = phase
         backend.command = ["timeout", "--kill-after=1s", "20s", "python3", "-B", decodeURIComponent(String(Qt.resolvedUrl("backend.py")).replace(/^file:\/\//, ""))].concat(args)
@@ -41,7 +72,9 @@ Panel {
     }
     function act(args) {
         if (busy) return
-        actionError = ""; statusError = ""; notice = ""
+        actionErrorText = ""; actionErrorKey = ""
+        statusErrorText = ""; statusErrorKey = ""
+        clearNotice()
         if (requestPhase === "reading") pendingAction = args
         else request("applying", args)
     }
@@ -50,9 +83,16 @@ Panel {
         if (requestPhase === "applying") {
             try {
                 var result = JSON.parse(output)
-                if (code === 0 && result.ok) notice = result.message || "Applied"
-                else actionError = result.error || diagnostics || "Could not apply hardware change"
-            } catch (e) { actionError = diagnostics || (timedOut ? "Hardware request timed out" : "Action returned no result") }
+                if (code === 0 && result.ok) {
+                    setNotice(result.message || "", "statusApplied")
+                } else {
+                    actionErrorText = result.error || diagnostics || ""
+                    actionErrorKey = actionErrorText ? "" : "errorApplyFailed"
+                }
+            } catch (e) {
+                actionErrorText = diagnostics || ""
+                actionErrorKey = actionErrorText ? "" : (timedOut ? "errorTimedOut" : "errorNoResult")
+            }
             request("confirming", ["status"])
             return
         }
@@ -68,14 +108,24 @@ Panel {
             }
             report = snapshot
             if (zone >= report.devices.length) zone = 0
-            statusError = ""
+            statusErrorText = ""; statusErrorKey = ""
         } catch (e) {
-            statusError = diagnostics || (timedOut ? "Hardware request timed out" : "Could not read hardware status")
+            statusErrorText = diagnostics || ""
+            statusErrorKey = statusErrorText ? "" : (timedOut ? "errorTimedOut" : "errorReadStatus")
             pendingAction = null
         }
         requestPhase = "idle"
     }
-    onOpenedChanged: if (opened) refresh()
+    onOpenedChanged: {
+        if (opened) refresh()
+        else clearNotice()
+    }
+    onPageChanged: clearNotice()
+    Timer {
+        id: noticeTimer
+        interval: 2500
+        onTriggered: root.clearNotice()
+    }
     Timer { interval: 5000; running: root.opened; repeat: true; onTriggered: root.refresh() }
     FileView {
         path: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/rog-helper/fnlock/mode"
@@ -101,7 +151,7 @@ Panel {
         anchors.fill: parent
         bar: root.bar
         text: "󰢮"
-        tooltipText: "ROG Helper"
+        tooltipText: strings.t("appTitle")
         onPressed: root.toggle()
     }
     component Label: Text {
@@ -128,7 +178,7 @@ Panel {
         owner: root
         open: root.opened
         focusTarget: content
-        contentWidth: fittedContentWidth(Commons.Style.space(328))
+        contentWidth: fittedContentWidth(Commons.Style.space(360))
         contentHeight: fittedContentHeight(body.implicitHeight, Commons.Style.space(660))
         Item {
             id: content
@@ -147,29 +197,29 @@ Panel {
                     spacing: Commons.Style.space(14)
                     PanelHero {
                         width: parent.width
-                        title: "ROG Helper"
-                        meta: root.report.model || "Detecting hardware…"
-                        iconComponent: Component { Text { text: "󰢮"; color: root.fg; font.family: root.family; font.pixelSize: Commons.Style.font.display } }
-                        foreground: root.fg
-                        fontFamily: root.family
-                        trailingControl: Component {
-                            ToggleSwitch {
-                                width: implicitWidth
-                                height: implicitHeight
-                                visible: root.page === "Lights" && !!root.device
-                                enabled: root.device && root.device.available !== false
-                                foreground: root.fg
-                                checked: root.device ? root.device.brightness > 0 : false
-                                busy: root.busy
-                                onToggled: root.act(["brightness", root.device.path, checked ? "0" : "2"])
+                        title: strings.t("appTitle")
+                        meta: root.report.model || strings.t("detectingHardware")
+                        iconComponent: Component {
+                            Text {
+                                textFormat: Text.PlainText
+                                text: "󰢮"
+                                color: root.fg
+                                font.family: root.family
+                                font.pixelSize: Commons.Style.font.display
                             }
                         }
+                        foreground: root.fg
+                        fontFamily: root.family
                     }
                     Choices {
                         width: parent.width
                         options: {
-                            var pages = [{value:"Lights",label:"Lights"},{value:"Power",label:"Power"},{value:"Battery",label:"Battery"}]
-                            if (root.fnLock.supported) pages.push({value:"Keyboard",label:"Keyboard"})
+                            var pages = [
+                                {value: "Lights", label: strings.t("tab.lights")},
+                                {value: "Power", label: strings.t("tab.power")},
+                                {value: "Battery", label: strings.t("tab.battery")}
+                            ]
+                            if (root.fnLock.supported) pages.push({value: "Keyboard", label: strings.t("tab.keyboard")})
                             return pages
                         }
                         value: root.page
@@ -179,34 +229,65 @@ Panel {
                         width: parent.width
                         spacing: Commons.Style.space(12)
                         visible: root.page === "Lights"
-                        Label { text: "Independent · Control zones separately"; opacity: 0.7 }
-                        Section { text: "ZONE" }
+                        Label { text: strings.t("lightsSubtitle"); opacity: 0.7 }
+                        Item {
+                            width: parent.width
+                            implicitHeight: Math.max(zoneHeader.implicitHeight, zonePowerRow.implicitHeight)
+                            Section {
+                                id: zoneHeader
+                                anchors.left: parent.left
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: strings.t("sectionZone")
+                            }
+                            Row {
+                                id: zonePowerRow
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: Commons.Style.space(8)
+                                visible: !!root.device
+                                Label {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    opacity: 0.75
+                                    text: root.device ? strings.t("zonePower").arg(root.zoneLabel(root.device.name)) : ""
+                                }
+                                ToggleSwitch {
+                                    width: implicitWidth
+                                    height: implicitHeight
+                                    trackHeight: Math.max(16, Math.round(Commons.Style.spacing.controlHeight * 0.45))
+                                    enabled: !root.busy && !!root.device && root.device.available !== false
+                                    foreground: root.fg
+                                    checked: root.device ? root.device.brightness > 0 : false
+                                    busy: root.busy
+                                    onToggled: if (root.device) root.act(["brightness", root.device.path, checked ? "0" : "2"])
+                                }
+                            }
+                        }
                         Choices {
                             width: parent.width
-                            options: root.report.devices.map(function(d,i) {return {value:String(i),label:d.name}})
+                            options: root.report.devices.map(function(d, i) { return {value: String(i), label: root.zoneLabel(d.name)} })
                             value: String(root.zone)
                             onChanged: function(value) { root.zone = Number(value) }
                         }
-                        Label { visible: !root.device; text: "No supported asusd lighting device detected."; width: parent.width; wrapMode: Text.WordWrap }
-                        Section { text: "BRIGHTNESS"; visible: !!root.device }
+                        Label { visible: !root.device; text: strings.t("noAuraDevice"); width: parent.width; wrapMode: Text.WordWrap }
+                        Section { text: strings.t("sectionBrightness"); visible: !!root.device }
                         Choices {
                             width: parent.width
                             visible: !!root.device
                             enabled: !root.busy && root.device && root.device.available !== false
-                            options: root.device ? root.device.brightnessLevels.map(function(n) { return {value:String(n),label:["Off","Low","Med","High"][n] || String(n)} }) : []
+                            options: root.device ? root.device.brightnessLevels.map(function(n) { return {value: String(n), label: root.brightnessLabel(n)} }) : []
                             value: root.device ? String(root.device.brightness) : ""
-                            onChanged: function(value) { root.act(["brightness",root.device.path,value]) }
+                            onChanged: function(value) { root.act(["brightness", root.device.path, value]) }
                         }
-                        Section { text: "MODE"; visible: !!root.device }
+                        Section { text: strings.t("sectionMode"); visible: !!root.device }
                         Choices {
                             width: parent.width
                             visible: !!root.device
                             enabled: !root.busy && root.device && root.device.available !== false
-                            options: root.device ? root.device.modes.map(function(m) {return {value:String(m.value),label:m.label}}) : []
+                            options: root.device ? root.device.modes.map(function(m) { return {value: String(m.value), label: root.modeLabel(m.label)} }) : []
                             value: root.device ? String(root.device.mode) : ""
-                            onChanged: function(value) { root.act(["mode",root.device.path,value]) }
+                            onChanged: function(value) { root.act(["mode", root.device.path, value]) }
                         }
-                        Section { text: "COLOR"; visible: !!root.device }
+                        Section { text: strings.t("sectionColor"); visible: !!root.device }
                         LedColorControl {
                             width: parent.width
                             visible: !!root.device
@@ -219,19 +300,19 @@ Panel {
                             onApplyColor: function(target, color) { root.act(["color", target, color]) }
                             onApplyThemeRole: function(target, role) { root.act(["keyboard-theme-role", target, role]) }
                         }
-                        Label { width: parent.width; wrapMode: Text.WordWrap; opacity: 0.65; text: root.device && root.device.note ? root.device.note : "Modes reported by asusd · Changes persist through asusd" }
+                        Label { width: parent.width; wrapMode: Text.WordWrap; opacity: 0.65; text: root.device && root.device.note ? root.device.note : strings.t("lightsFooter") }
                     }
                     Column {
                         width: parent.width; spacing: Commons.Style.space(12)
                         visible: root.page === "Power"
-                        Section { text: "PERFORMANCE PROFILE" }
+                        Section { text: strings.t("sectionPerformanceProfile") }
                         Choices {
                             width: parent.width
-                            options: root.report.power.profiles.map(function(p) {return {value:p,label:({"power-saver":"Quiet","balanced":"Balanced","performance":"Performance"})[p] || p}})
+                            options: root.report.power.profiles.map(function(p) { return {value: p, label: root.profileLabel(p)} })
                             value: root.report.power.profile || ""
-                            onChanged: function(value) { root.act(["profile",value]) }
+                            onChanged: function(value) { root.act(["profile", value]) }
                         }
-                        Label { width: parent.width; wrapMode: Text.WordWrap; opacity: 0.65; text: "Uses power-profiles-daemon. asusd may select its configured profile when AC power changes." }
+                        Label { width: parent.width; wrapMode: Text.WordWrap; opacity: 0.65; text: strings.t("profileNote") }
                         Column {
                             width: parent.width
                             spacing: Commons.Style.space(8)
@@ -240,15 +321,17 @@ Panel {
                             Choices {
                                 width: parent.width
                                 enabled: !root.busy && (root.refreshRate.available === true || root.refreshRate.enabled === true)
-                                options: [{value:"off",label:strings.t("refreshOff")},{value:"on",label:strings.t("refreshAuto")}]
+                                options: [{value: "off", label: strings.t("refreshOff")}, {value: "on", label: strings.t("refreshAuto")}]
                                 value: root.refreshRate.enabled ? "on" : "off"
-                                onChanged: function(value) { root.act(["auto-refresh",value]) }
+                                onChanged: function(value) { root.act(["auto-refresh", value]) }
                             }
                             Label {
                                 width: parent.width
                                 wrapMode: Text.WordWrap
                                 opacity: 0.65
-                                text: root.refreshRate.message || strings.t("refreshSummary").arg(root.refreshRate.rate || "—")
+                                text: root.refreshRate.message || strings.t("refreshSummary").arg(
+                                    root.refreshRate.rate != null ? Commons.I18n.formatNumber(root.refreshRate.rate, 0) : "—"
+                                )
                             }
                         }
                         Section { visible: Object.keys(root.powerLimits).length > 0; text: strings.t("firmwarePowerLimits") }
@@ -256,37 +339,77 @@ Panel {
                             model: ["PL1", "PL2", "PL3"].filter(key => root.powerLimits[key] !== undefined)
                             Label {
                                 required property string modelData
-                                text: strings.t("powerLimit." + modelData).arg(root.powerLimits[modelData])
+                                text: strings.t("powerLimit." + modelData).arg(Commons.I18n.formatNumber(root.powerLimits[modelData], 0))
                             }
                         }
-                        Section { text: "TEMPERATURES + FANS" }
-                        Repeater {
-                            model: root.report.sensors
-                            Label { required property var modelData; text: modelData.label + "   " + modelData.value + " " + modelData.unit }
+                        Section { text: strings.t("sectionSensors") }
+                        Column {
+                            width: parent.width
+                            spacing: Commons.Style.space(6)
+                            Repeater {
+                                model: root.report.sensors
+                                Row {
+                                    required property var modelData
+                                    width: parent.width
+                                    spacing: Commons.Style.space(8)
+                                    Label {
+                                        width: Math.max(0, parent.width - sensorValue.implicitWidth - parent.spacing)
+                                        elide: Text.ElideRight
+                                        opacity: 0.85
+                                        text: root.sensorLabel(modelData.label)
+                                    }
+                                    Label {
+                                        id: sensorValue
+                                        text: strings.t("sensorReading")
+                                            .arg(Commons.I18n.formatNumber(modelData.value, modelData.unit === "°C" ? 1 : 0))
+                                            .arg(modelData.unit)
+                                    }
+                                }
+                            }
                         }
-                        Label { width: parent.width; wrapMode: Text.WordWrap; text: "Fan curves: firmware managed. Custom curve editing and power-limit tuning deferred pending validation. GPU switching: unavailable in this version."; opacity: 0.65 }
+                        Label { width: parent.width; wrapMode: Text.WordWrap; text: strings.t("fansNote"); opacity: 0.65 }
                     }
                     Column {
                         width: parent.width; spacing: Commons.Style.space(12)
                         visible: root.page === "Battery"
-                        Section { text: "CHARGE LIMIT" }
+                        Section { text: strings.t("sectionChargeLimit") }
                         Repeater {
-                            model: root.report.batteries.filter(function(b) {return b.name.indexOf("BAT") === 0})
+                            model: root.report.batteries.filter(function(b) { return b.name.indexOf("BAT") === 0 })
                             Column {
                                 required property var modelData
+                                readonly property bool hasLimit: modelData.limit !== null && modelData.limit !== undefined && modelData.limit !== ""
+                                readonly property real numericLimit: hasLimit ? Number(modelData.limit) : NaN
+                                readonly property bool hasCapacity: modelData.capacity !== null && modelData.capacity !== undefined && modelData.capacity !== ""
                                 width: parent.width; spacing: Commons.Style.space(12)
-                                Label { text: modelData.name + " · " + modelData.capacity + "% · " + modelData.status }
+                                Label {
+                                    text: hasCapacity
+                                        ? strings.t("batterySummary")
+                                            .arg(modelData.name)
+                                            .arg(Commons.I18n.formatNumber(Number(modelData.capacity), 0))
+                                            .arg(modelData.status || strings.t("batteryStatusUnknown"))
+                                        : strings.t("batterySummaryNoCapacity")
+                                            .arg(modelData.name)
+                                            .arg(modelData.status || strings.t("batteryStatusUnknown"))
+                                }
                                 Choices {
                                     width: parent.width
-                                    enabled: !root.busy && modelData.limit !== null
-                                    options: [{value:"60",label:"60%"},{value:"80",label:"80%"},{value:"100",label:"100%"}]
-                                    value: modelData.limit || ""
-                                    onChanged: function(value) { root.act(["charge",value]) }
+                                    enabled: !root.busy && hasLimit
+                                    options: [
+                                        {value: "60", label: strings.t("percentOption").arg(Commons.I18n.formatNumber(60, 0))},
+                                        {value: "80", label: strings.t("percentOption").arg(Commons.I18n.formatNumber(80, 0))},
+                                        {value: "100", label: strings.t("percentOption").arg(Commons.I18n.formatNumber(100, 0))}
+                                    ]
+                                    value: hasLimit ? String(modelData.limit) : ""
+                                    onChanged: function(value) { root.act(["charge", value]) }
                                 }
-                                Label { text: modelData.limit === null ? "Charge limit unsupported" : "Current charge limit: " + modelData.limit + "%" }
+                                Label {
+                                    text: hasLimit
+                                        ? strings.t("chargeLimitCurrent").arg(Commons.I18n.formatNumber(numericLimit, 0))
+                                        : strings.t("chargeLimitUnsupported")
+                                }
                                 Button {
-                                    visible: root.report.chargeOnce === true && modelData.limit !== null
-                                    enabled: !root.busy && root.report.onBattery === false && Number(modelData.limit) < 100
+                                    visible: root.report.chargeOnce === true && hasLimit
+                                    enabled: !root.busy && root.report.onBattery === false && numericLimit >= 20 && numericLimit < 100
                                     text: strings.t("chargeOnce")
                                     foreground: root.fg
                                     fontFamily: root.family
@@ -297,50 +420,56 @@ Panel {
                                 Label {
                                     width: parent.width
                                     wrapMode: Text.WordWrap
-                                    visible: root.report.chargeOnce === true && modelData.limit !== null
+                                    visible: root.report.chargeOnce === true && hasLimit
                                     opacity: 0.65
                                     text: strings.t(root.report.onBattery === false ? "chargeOnceRestore" : "chargeOncePlugIn")
                                 }
                                 Label {
                                     visible: modelData.watts != null
-                                    text: strings.t("batteryPower").arg(modelData.watts)
+                                    text: strings.t("batteryPower").arg(Commons.I18n.formatNumber(modelData.watts, 1))
                                 }
                                 Label {
                                     width: parent.width
                                     wrapMode: Text.WordWrap
                                     visible: modelData.health != null
                                     text: modelData.fullWh != null
-                                        ? strings.t("batteryCapacity").arg(modelData.fullWh).arg(modelData.designWh).arg(modelData.health)
-                                        : strings.t("batteryHealth").arg(modelData.health)
+                                        ? strings.t("batteryCapacity")
+                                            .arg(Commons.I18n.formatNumber(modelData.fullWh, 1))
+                                            .arg(Commons.I18n.formatNumber(modelData.designWh, 1))
+                                            .arg(Commons.I18n.formatNumber(modelData.health, 0))
+                                        : strings.t("batteryHealth").arg(Commons.I18n.formatNumber(modelData.health, 0))
                                 }
                             }
                         }
-                        Label { width: parent.width; wrapMode: Text.WordWrap; opacity: 0.65; text: "Saved by asusd. A lower limit stops further charging; it does not discharge the battery." }
+                        Label { width: parent.width; wrapMode: Text.WordWrap; opacity: 0.65; text: strings.t("batteryNote") }
                     }
                     Column {
                         width: parent.width
                         spacing: Commons.Style.space(12)
                         visible: root.page === "Keyboard"
-                        Section { text: "SOFTWARE FN LOCK" }
+                        Section { text: strings.t("sectionFnLock") }
                         Choices {
                             width: parent.width
                             enabled: !root.busy && root.fnLock.available === true
-                            options: [{value:"function",label:"Function keys"},{value:"media",label:"Media keys"}]
+                            options: [
+                                {value: "function", label: strings.t("fnLockFunction")},
+                                {value: "media", label: strings.t("fnLockMedia")}
+                            ]
                             value: root.fnLock.mode || ""
-                            onChanged: function(value) { root.act(["fnlock",value]) }
+                            onChanged: function(value) { root.act(["fnlock", value]) }
                         }
                         Label {
                             width: parent.width
                             wrapMode: Text.WordWrap
                             text: root.fnLock.message || (root.fnLock.configured
-                                ? "Fn+Esc switches modes on the detachable keyboard. The firmware and Esc LED are independent."
-                                : "Optional setup is required. Run scripts/install-fnlock.sh from the installed ROG Helper folder.")
+                                ? strings.t("fnLockConfiguredHint")
+                                : strings.t("fnLockSetupHint"))
                         }
                     }
                     Label {
                         width: parent.width; wrapMode: Text.Wrap
                         visible: text !== ""
-                        text: root.error || (root.report.errors || []).join("\n") || (root.busy ? "Applying…" : root.notice)
+                        text: root.error || (root.report.errors || []).join("\n") || (root.busy ? strings.t("statusApplying") : root.notice)
                         color: root.error ? Commons.Color.urgent : root.fg
                     }
                 }

@@ -13,11 +13,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import fnlock as fn
 
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
 HYPR = CONFIG / "hypr"
 PLUGIN = CONFIG / "omarchy/plugins/rog-helper"
 INPUT = HYPR / "input.lua"
 BINDS = HYPR / "bindings.lua"
-LEGACY_MODE = Path.home() / ".local/state/omarchy/z13-fnlock-enabled"
+LEGACY_MODE = STATE_HOME / "omarchy/z13-fnlock-enabled"
 LEGACY_DESCRIPTION = "Toggle Z13 Fn-lock"
 LEGACY_MARKER = "-- ROG Helper migrated the Z13 Fn+Esc binding from here.\n"
 LEGACY_BIND = '''-- Fn+Esc is emitted as KEY_FN_ESC by the Z13 USB keyboard.
@@ -98,10 +99,10 @@ def build_keymap(settings):
     result, count = re.subn(r'(?m)^([ \t]*name\[1\]\s*=\s*"[^"\n]*)(")', r'\g<1>' + fn.KEYMAP_SUFFIX + r'\2', result)
     if count != 1:
         raise RuntimeError("Could not identify the XKB layout group.")
-    for key, symbol in SYMBOLS.items():
+    for index, (key, symbol) in enumerate(SYMBOLS.items(), start=1):
         result, count = re.subn(
             rf"(?ms)^(\s*)key <{key}>\s*\{{.*?\}};",
-            rf"\1key <{key}> {{ [ {symbol} ] }};",
+            rf'\1key <{key}> {{ type= "CTRL+ALT", symbols[1]= [ {symbol}, {symbol}, {symbol}, {symbol}, XF86Switch_VT_{index} ] }};',
             result,
         )
         if count != 1:
@@ -187,7 +188,7 @@ def install():
     if not keyboards:
         raise RuntimeError("Attach the GZ302EA keyboard before setup.")
     settings = fn.layout()
-    if any(any(key.get(field) != value for field, value in settings.items()) for key in keyboards):
+    if any(any((key.get(field) or "") != value for field, value in settings.items()) for key in keyboards):
         raise RuntimeError("The Z13 keyboard has layout overrides. Review them before setup.")
     before, after, legacy = inspect_config()
     initial = "media" if legacy and LEGACY_MODE.exists() else "function"
