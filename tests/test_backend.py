@@ -1,3 +1,5 @@
+import contextlib
+import json
 import unittest
 import os
 import subprocess
@@ -5,6 +7,7 @@ import sys
 import tempfile
 from pathlib import Path
 from contextlib import ExitStack
+from unittest import mock
 from unittest.mock import patch
 import backend
 from button_listener import matches_frame
@@ -304,5 +307,80 @@ class Validation(unittest.TestCase):
   self.assertIn(button_sub.decode().strip(), revoke)
   self.assertIn(lightbar_sub.decode().strip(), revoke)
   self.assertNotIn('$plugin_dir/scripts/$rule_name', revoke)
+
+ def test_login_lighting_defaults_validation_and_unlock_readback(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   state = Path(tmp)/'state'
+   state.mkdir()
+   login_cfg = state/'login-lighting.json'
+   unlock_cfg = Path(tmp)/'unlock-lighting'
+   writer = Path(tmp)/'write-unlock-lighting'
+   writer.write_text('#!/bin/bash\n')
+   login_cfg.write_text('{bad json')
+   unlock_cfg.write_text('medium FF7700\n')
+   with (mock.patch.object(backend, 'LOGIN_SETTINGS', login_cfg),
+         mock.patch.object(backend, 'UNLOCK_LIGHTING_CONFIG', unlock_cfg),
+         mock.patch.object(backend, 'UNLOCK_LIGHTING_WRITER', writer),
+         mock.patch.object(backend, 'keyboard_theme_lock', lambda: contextlib.nullcontext())):
+    info = backend.login_lighting()
+    self.assertEqual((info['brightness'], info['mode'], info['custom']), ('2', 'desktop', '#ffffff'))
+    self.assertTrue(info['unlockHelperInstalled'])
+    self.assertEqual(info['unlockApplied'], {'brightness': '2', 'color': '#ff7700'})
+
+    msg = backend.action(['login-setting', 'custom', '#FF7700'])
+    self.assertIn('Apply at disk unlock', msg)
+    self.assertEqual(json.loads(login_cfg.read_text())['custom'], '#ff7700')
+
+    with self.assertRaises(ValueError):
+     backend.action(['login-setting', 'brightness', '9'])
+    with self.assertRaises(ValueError):
+     backend.action(['login-setting', 'custom', 'not-a-color'])
+
+ def test_login_sync_unlock_passes_validated_args_and_handles_missing_helper(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   login_cfg = Path(tmp)/'login-lighting.json'
+   login_cfg.write_text(json.dumps({'brightness': '2', 'mode': 'custom', 'custom': '#ff7700'}))
+   writer = Path(tmp)/'rog-helper-write-unlock-lighting'
+   calls = []
+   def fake_run(cmd, **kwargs):
+    calls.append(cmd)
+    return mock.Mock(returncode=0, stdout='', stderr='')
+   with (mock.patch.object(backend, 'LOGIN_SETTINGS', login_cfg),
+         mock.patch.object(backend, 'UNLOCK_LIGHTING_WRITER', writer),
+         mock.patch.object(backend, 'keyboard_theme_lock', lambda: contextlib.nullcontext()),
+         mock.patch.object(backend.subprocess, 'run', side_effect=fake_run)):
+    with self.assertRaises(RuntimeError):
+     backend.action(['login-sync-unlock'])
+    writer.write_text('#!/bin/bash\n')
+    result = backend.action(['login-sync-unlock'])
+    self.assertIn('next startup', result)
+    self.assertEqual(calls[-1], ['/usr/bin/pkexec', str(writer), 'medium', 'ff7700'])
+
+ def test_login_boot_and_restore_round_trip(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   login_cfg = Path(tmp)/'login-lighting.json'
+   restore_cfg = Path(tmp)/'login-lighting-restore.json'
+   login_cfg.write_text(json.dumps({'brightness': '1', 'mode': 'custom', 'custom': '#ff7700'}))
+   keyboard = {
+    'name': 'Keyboard',
+    'path': '/xyz/ljones/aura/1a30',
+    'brightness': 3,
+    'color': '#00ff00',
+    'effect': [0, 0, [0, 255, 0], [0, 0, 0], 'Med', 'Forward'],
+   }
+   set_calls = []
+   with (mock.patch.object(backend, 'LOGIN_SETTINGS', login_cfg),
+         mock.patch.object(backend, 'LOGIN_RESTORE', restore_cfg),
+         mock.patch.object(backend, 'UNLOCK_LIGHTING_CONFIG', Path(tmp)/'missing'),
+         mock.patch.object(backend, 'keyboard_theme_lock', lambda: contextlib.nullcontext()),
+         mock.patch.object(backend, 'aura_devices', return_value=[keyboard]),
+         mock.patch.object(backend, 'set_property', side_effect=lambda *a: set_calls.append(a))):
+    backend.action(['login-boot'])
+    self.assertTrue(restore_cfg.is_file())
+    self.assertTrue(any(c[1] == 'Brightness' and c[3] == '1' for c in set_calls))
+    set_calls.clear()
+    backend.action(['login-restore'])
+    self.assertFalse(restore_cfg.exists())
+    self.assertTrue(any(c[1] == 'Brightness' and c[3] == 3 for c in set_calls))
 
 if __name__=='__main__': unittest.main()

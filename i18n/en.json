@@ -11,6 +11,7 @@
   "tab.power": "Power",
   "tab.battery": "Battery",
   "tab.keyboard": "Keyboard",
+  "tab.login": "Login",
   "lightsSubtitle": "Independent · Control zones separately",
   "sectionZone": "ZONE",
   "zonePower": "%1 power",
@@ -82,5 +83,15 @@
   "fnLockFunction": "Function keys",
   "fnLockMedia": "Media keys",
   "fnLockConfiguredHint": "Fn+Esc switches modes on the detachable keyboard. The firmware and Esc LED are independent.",
-  "fnLockSetupHint": "Optional setup is required. Run scripts/install-fnlock.sh from the installed ROG Helper folder."
+  "fnLockSetupHint": "Optional setup is required. Run scripts/install-fnlock.sh from the installed ROG Helper folder.",
+  "sectionLoginLighting": "LOGIN + DISK UNLOCK LIGHTING",
+  "loginModeDesktop": "Desktop color",
+  "loginModeLogo": "Login logo",
+  "loginModeCustom": "Custom",
+  "loginPreview": "Preview color",
+  "loginApplyUnlock": "Apply at disk unlock",
+  "loginUnlockUpToDate": "Disk unlock matches this selection (%1 · %2).",
+  "loginUnlockPending": "Not yet saved to the boot image (disk unlock currently uses %1 · %2). Click Apply at disk unlock to update startup.",
+  "loginUnlockHelperMissing": "Optional setup is required for disk unlock lighting. Run scripts/install-unlock-lighting.sh from the installed ROG Helper folder.",
+  "loginFooter": "Preview tests live on the keyboard for 3s. Apply at disk unlock saves this selection into the boot image."
 }

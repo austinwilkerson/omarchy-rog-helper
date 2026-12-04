@@ -64,7 +64,7 @@ Panel {
 
     function request(phase, args) {
         requestPhase = phase
-        backend.command = ["timeout", "--kill-after=1s", "20s", "python3", "-B", decodeURIComponent(String(Qt.resolvedUrl("backend.py")).replace(/^file:\/\//, ""))].concat(args)
+        backend.command = ["timeout", "--kill-after=1s", args[0] === "login-sync-unlock" ? "250s" : "20s", "python3", "-B", decodeURIComponent(String(Qt.resolvedUrl("backend.py")).replace(/^file:\/\//, ""))].concat(args)
         backend.running = true
     }
     function refresh() {
@@ -178,7 +178,7 @@ Panel {
         owner: root
         open: root.opened
         focusTarget: content
-        contentWidth: fittedContentWidth(Commons.Style.space(360))
+        contentWidth: fittedContentWidth(Commons.Style.space(400))
         contentHeight: fittedContentHeight(body.implicitHeight, Commons.Style.space(660))
         Item {
             id: content
@@ -220,6 +220,7 @@ Panel {
                                 {value: "Battery", label: strings.t("tab.battery")}
                             ]
                             if (root.fnLock.supported) pages.push({value: "Keyboard", label: strings.t("tab.keyboard")})
+                            pages.push({value: "Login", label: strings.t("tab.login")})
                             return pages
                         }
                         value: root.page
@@ -301,6 +302,91 @@ Panel {
                             onApplyThemeRole: function(target, role) { root.act(["keyboard-theme-role", target, role]) }
                         }
                         Label { width: parent.width; wrapMode: Text.WordWrap; opacity: 0.65; text: root.device && root.device.note ? root.device.note : strings.t("lightsFooter") }
+                    }
+                    Column {
+                        id: loginSection
+                        width: parent.width
+                        spacing: Commons.Style.space(8)
+                        visible: root.page === "Login"
+                        enabled: !root.busy
+                        readonly property var lighting: root.report.loginLighting || ({})
+                        readonly property string activeMode: lighting.mode || "desktop"
+                        readonly property string activeBrightness: lighting.brightness || "2"
+                        readonly property string desktopColor: ((root.report.devices || []).find(d => d.name === "Keyboard")?.color || "#ffffff").toLowerCase()
+                        readonly property string selectedColor: activeMode === "logo" ? (lighting.logo || "#a8cd76")
+                                                              : activeMode === "custom" ? (lighting.custom || "#ffffff")
+                                                              : desktopColor
+                        readonly property string targetUnlockColor: activeMode === "logo" ? "logo"
+                                                                  : activeMode === "custom" ? (lighting.custom || "#ffffff").toLowerCase()
+                                                                  : desktopColor
+                        readonly property var unlockApplied: lighting.unlockApplied || null
+                        readonly property bool unlockMatches: !!unlockApplied
+                            && unlockApplied.brightness === activeBrightness
+                            && (activeBrightness === "0" || unlockApplied.color === targetUnlockColor)
+                        Section { text: strings.t("sectionLoginLighting") }
+                        Choices {
+                            width: parent.width
+                            options: [0, 1, 2, 3].map(n => ({value: String(n), label: root.brightnessLabel(n)}))
+                            value: loginSection.activeBrightness
+                            onChanged: value => root.act(["login-setting", "brightness", value])
+                        }
+                        Choices {
+                            width: parent.width
+                            options: [
+                                {value: "desktop", label: strings.t("loginModeDesktop")},
+                                {value: "logo", label: strings.t("loginModeLogo")},
+                                {value: "custom", label: strings.t("loginModeCustom")}
+                            ]
+                            value: loginSection.activeMode
+                            onChanged: value => root.act(["login-setting", "mode", value])
+                        }
+                        Row {
+                            spacing: Commons.Style.space(8)
+                            Rectangle {
+                                width: Commons.Style.space(22)
+                                height: width
+                                radius: Commons.Style.space(4)
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: loginSection.selectedColor
+                                border.width: 1
+                                border.color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.35)
+                            }
+                            Controls.Button {
+                                text: strings.t("loginPreview")
+                                onClicked: root.act(["login-test"])
+                            }
+                            Controls.Button {
+                                text: strings.t("loginApplyUnlock")
+                                enabled: !root.busy && loginSection.lighting.unlockHelperInstalled !== false
+                                onClicked: root.act(["login-sync-unlock"])
+                            }
+                        }
+                        LedColorControl {
+                            width: parent.width
+                            visible: loginSection.activeMode === "custom"
+                            target: "login"
+                            currentColor: loginSection.lighting.custom || "#ffffff"
+                            fontFamily: root.family
+                            onApplyColor: (target, color) => root.act(["login-setting", "custom", color])
+                        }
+                        Label {
+                            width: parent.width
+                            wrapMode: Text.WordWrap
+                            opacity: 0.7
+                            text: {
+                                if (loginSection.lighting.unlockHelperInstalled === false)
+                                    return strings.t("loginUnlockHelperMissing")
+                                if (loginSection.unlockApplied) {
+                                    var bLabel = root.brightnessLabel(Number(loginSection.unlockApplied.brightness))
+                                    var cLabel = loginSection.unlockApplied.color === "logo"
+                                        ? strings.t("loginModeLogo")
+                                        : loginSection.unlockApplied.color.toUpperCase()
+                                    var key = loginSection.unlockMatches ? "loginUnlockUpToDate" : "loginUnlockPending"
+                                    return strings.t(key).arg(bLabel).arg(cLabel)
+                                }
+                                return strings.t("loginFooter")
+                            }
+                        }
                     }
                     Column {
                         width: parent.width; spacing: Commons.Style.space(12)

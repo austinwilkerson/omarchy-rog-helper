@@ -1,0 +1,12 @@
+#!/bin/bash
+set -eu
+[[ $# == 2 && $1 =~ ^(off|low|medium|high)$ && $2 =~ ^(logo|[0-9a-fA-F]{6})$ ]] || exit 2
+dir=/etc/rog-helper
+install -d "$dir"
+tmp=$(mktemp "$dir/.rog-keyboard.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+printf '%s %s\n' "$1" "$2" > "$tmp"
+chmod 0644 "$tmp"
+mv -f -- "$tmp" "$dir/unlock-lighting"
+sync -f "$dir"
+exec /usr/bin/omarchy-boot-rebuild linux-omarchy

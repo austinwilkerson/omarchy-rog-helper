@@ -19,6 +19,7 @@ button. The panel follows your current Omarchy theme.
 - **Battery:** 60%, 80% and 100% charge limits, a one-time charge to 100%,
   battery power and capacity compared with design capacity.
 - **Keyboard:** optional software Fn Lock for the GZ302EA detachable keyboard.
+- **Login:** choose keyboard brightness and color (Desktop color, Login logo, or Custom `#RRGGBB`) for pre-login and optional GZ302EA disk-unlock early boot, with live **Preview color** and **Apply at disk unlock**.
 - **ROG button:** optional support for opening and closing the panel on GZ302EA.
 
 Open the panel from the bar, use Tab to navigate controls, and press Escape to
@@ -201,6 +202,7 @@ the plugin:
 ~/.config/omarchy/plugins/rog-helper/scripts/remove-fnlock.sh
 ~/.config/omarchy/plugins/rog-helper/scripts/remove-button.sh
 ~/.config/omarchy/plugins/rog-helper/scripts/remove-lightbar.sh
+~/.config/omarchy/plugins/rog-helper/scripts/remove-unlock-lighting.sh
 ~/.config/omarchy/plugins/rog-helper/scripts/remove-theme-hook.sh
 omarchy plugin remove rog-helper
 ```

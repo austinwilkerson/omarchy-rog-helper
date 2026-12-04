@@ -15,7 +15,7 @@ if [[ "$source_dir" != "$target_dir" ]]; then
     mkdir -p "$target_dir/i18n" "$target_dir/scripts"
     cp "$source_dir"/{Panel.qml,PowerService.qml,ColorPicker.qml,LedColorControl.qml,manifest.json,backend.py,power_state.py,button_listener.py,fnlock.py,fnlock.lua,README.md,LICENSE,RESEARCH.md,VALIDATION.md,THIRD_PARTY_NOTICES.md} "$target_dir/"
     cp "$source_dir"/i18n/*.json "$target_dir/i18n/"
-    cp "$source_dir"/scripts/{*.sh,*.py,*.rules} "$target_dir/scripts/"
+    cp "$source_dir"/scripts/{*.sh,*.py,*.rules,write-unlock-lighting} "$target_dir/scripts/"
     rm -rf "$target_dir/__pycache__" "$target_dir/scripts/__pycache__"
 fi
 if [[ -f "$config_dir/omarchy/shell.json" ]]; then

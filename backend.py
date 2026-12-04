@@ -236,6 +236,7 @@ def charge_once():
 
 def status():
     result={'model':read('/sys/class/dmi/id/product_name') or 'Unknown model', 'errors':[], 'fnlock':fnlock.status()}
+    result['loginLighting'] = login_lighting()
     result['keyboardThemeRole'] = keyboard_theme_role()
     jobs={'devices':aura_devices,'power':profiles,'sensors':sensors}
     with concurrent.futures.ThreadPoolExecutor() as pool:
@@ -365,8 +366,161 @@ def charge_limit_available():
     )
 
 
+LOGIN_SETTINGS = STATE_DIR / 'login-lighting.json'
+LOGIN_RESTORE = STATE_DIR / 'login-lighting-restore.json'
+UNLOCK_LIGHTING_WRITER = Path('/usr/local/libexec/rog-helper-write-unlock-lighting')
+UNLOCK_LIGHTING_CONFIG = Path('/etc/rog-helper/unlock-lighting')
+UNLOCK_LEVEL_TO_BRIGHTNESS = {'off': '0', 'low': '1', 'medium': '2', 'high': '3'}
+BRIGHTNESS_TO_UNLOCK_LEVEL = {v: k for k, v in UNLOCK_LEVEL_TO_BRIGHTNESS.items()}
+
+
+def _read_json_dict(path, limit=4096):
+    raw = read(path, limit=limit)
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def unlock_lighting_applied():
+    raw = read(UNLOCK_LIGHTING_CONFIG, limit=128)
+    if not raw:
+        return None
+    parts = raw.split()
+    if len(parts) != 2:
+        return None
+    level, color = parts[0].lower(), parts[1].lower()
+    brightness = UNLOCK_LEVEL_TO_BRIGHTNESS.get(level)
+    if brightness is None:
+        return None
+    if color != 'logo' and not re.fullmatch('[0-9a-f]{6}', color):
+        return None
+    return {'brightness': brightness, 'color': 'logo' if color == 'logo' else f'#{color}'}
+
+
+def login_lighting():
+    settings = {'brightness': '2', 'mode': 'desktop', 'custom': '#ffffff'}
+    saved = _read_json_dict(LOGIN_SETTINGS, limit=1024)
+    if str(saved.get('brightness', '')) in BRIGHTNESS_TO_UNLOCK_LEVEL:
+        settings['brightness'] = str(saved['brightness'])
+    if saved.get('mode') in ('desktop', 'logo', 'custom'):
+        settings['mode'] = saved['mode']
+    if isinstance(saved.get('custom'), str) and re.fullmatch('#[0-9a-fA-F]{6}', saved['custom']):
+        settings['custom'] = saved['custom'].lower()
+    palette = read('/var/lib/omarchy/login/colors') or ''
+    accent = re.search(r'^accent=(#[0-9a-fA-F]{6})$', palette, re.M)
+    settings['logo'] = accent[1].lower() if accent else '#a8cd76'
+    settings['unlockHelperInstalled'] = UNLOCK_LIGHTING_WRITER.is_file()
+    settings['unlockApplied'] = unlock_lighting_applied()
+    return settings
+
+
+def login_keyboard():
+    return next((device for device in aura_devices() if device['name'] == 'Keyboard'), None)
+
+
+def restore_login_effect(keyboard, snapshot):
+    effect = snapshot['effect']
+    if _valid_led_mode_data(effect):
+        set_property(keyboard['path'], 'LedModeData', '(uu(yyy)(yyy)ss)',
+                     effect[0], effect[1], *effect[2], *effect[3], effect[4], effect[5])
+    set_property(keyboard['path'], 'Brightness', 'u', snapshot['brightness'])
+
+
+def apply_login_lighting(keyboard):
+    settings = login_lighting()
+    if settings['mode'] != 'desktop' and settings['brightness'] != '0':
+        color = settings['logo' if settings['mode'] == 'logo' else 'custom']
+        effect = keyboard['effect']
+        if not _valid_led_mode_data(effect):
+            raise ValueError('Keyboard color is unavailable')
+        static = [0, *effect[1:]]
+        apply_aura_effect({**keyboard, 'effect': static}, 'color', color)
+    set_property(keyboard['path'], 'Brightness', 'u', settings['brightness'])
+
+
+def login_lighting_action(kind, values):
+    with keyboard_theme_lock():
+        if kind == 'login-setting':
+            key, value = values
+            valid = {
+                'brightness': value in BRIGHTNESS_TO_UNLOCK_LEVEL,
+                'mode': value in ('desktop', 'logo', 'custom'),
+                'custom': bool(re.fullmatch('#[0-9a-fA-F]{6}', value)),
+            }
+            if not valid.get(key):
+                raise ValueError('Invalid login lighting setting')
+            settings = login_lighting()
+            stored = {k: settings[k] for k in ('brightness', 'mode', 'custom')}
+            stored[key] = value.lower() if key == 'custom' else value
+            fnlock.atomic_write(LOGIN_SETTINGS, json.dumps(stored))
+            return 'Color selected. Apply at disk unlock to use it on startup.' if key == 'custom' else 'Login lighting saved'
+        if kind == 'login-sync-unlock':
+            settings = login_lighting()
+            level = BRIGHTNESS_TO_UNLOCK_LEVEL[settings['brightness']]
+            if settings['mode'] == 'logo':
+                color = 'logo'
+            elif settings['mode'] == 'custom':
+                color = settings['custom'][1:]
+            else:
+                keyboard = login_keyboard()
+                if not keyboard:
+                    raise ValueError('Attach the keyboard to save its desktop color')
+                kb_color = str(keyboard.get('color') or '')
+                if not re.fullmatch('#[0-9a-fA-F]{6}', kb_color):
+                    raise ValueError('Keyboard color is unavailable')
+                color = kb_color[1:].lower()
+            if not UNLOCK_LIGHTING_WRITER.is_file():
+                raise RuntimeError('Disk unlock lighting needs its system helper installed')
+            command = ['/usr/bin/pkexec', str(UNLOCK_LIGHTING_WRITER), level, color]
+            subprocess.run(['/usr/bin/omarchy-shell', '-q', 'omarchy.polkit', 'expect',
+                            ' '.join(command[1:]), 'Save ROG Helper keyboard lighting for disk unlock'],
+                           timeout=5, check=False)
+            result = subprocess.run(command, capture_output=True, text=True, timeout=240)
+            if result.returncode:
+                raise RuntimeError(result.stderr.strip().splitlines()[-1] if result.stderr.strip()
+                                   else 'Could not update the disk unlock lighting')
+            return 'Disk unlock lighting saved for next startup'
+        boot = read('/proc/sys/kernel/random/boot_id')
+        keyboard = login_keyboard()
+        if kind == 'login-restore':
+            snapshot = _read_json_dict(LOGIN_RESTORE, limit=4096)
+            if keyboard and snapshot.get('boot') == boot and 'brightness' in snapshot and 'effect' in snapshot:
+                restore_login_effect(keyboard, snapshot)
+                LOGIN_RESTORE.unlink(missing_ok=True)
+            return
+        if kind == 'login-boot':
+            for _ in range(12):
+                if keyboard:
+                    break
+                time.sleep(0.25)
+                keyboard = login_keyboard()
+            if not keyboard:
+                return
+            snapshot = {key: keyboard[key] for key in ('brightness', 'effect')}
+            snapshot['boot'] = boot
+            existing = _read_json_dict(LOGIN_RESTORE, limit=4096)
+            if existing.get('boot') != boot:
+                fnlock.atomic_write(LOGIN_RESTORE, json.dumps(snapshot))
+            apply_login_lighting(keyboard)
+            return
+        if not keyboard:
+            raise ValueError('Attach the keyboard to preview login lighting')
+        try:
+            apply_login_lighting(keyboard)
+            time.sleep(3)
+        finally:
+            restore_login_effect(keyboard, keyboard)
+        return 'Preview finished'
+
+
 def action(args):
     kind,*values=args
+    if (kind == 'login-setting' and len(values) == 2) or (kind in ('login-test', 'login-boot', 'login-restore', 'login-sync-unlock') and not values):
+        return login_lighting_action(kind, values)
     if kind=='fnlock' and len(values)==1:
         return {'function': 'Function keys', 'media': 'Media keys'}[fnlock.change(values[0])]
     elif kind=='fnlock-hotkey' and len(values)==1:
