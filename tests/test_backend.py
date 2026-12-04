@@ -296,17 +296,23 @@ class Validation(unittest.TestCase):
 
   self.assertIn(button_sha, install_btn)
   self.assertIn(button_bytes.decode().strip(), install_btn)
-  self.assertNotIn('sudo install -m 644 "$plugin_dir', install_btn)
+  self.assertIn('mktemp -d /run/rog-helper-udev.XXXXXX', install_btn)
+  self.assertNotIn('sudo install', install_btn)
 
   self.assertIn(lightbar_sha, install_lb)
   self.assertIn(lightbar_bytes.decode().strip(), install_lb)
-  self.assertNotIn('sudo install -m 644 "$plugin_dir', install_lb)
+  self.assertIn('mktemp -d /run/rog-helper-udev.XXXXXX', install_lb)
+  self.assertNotIn('sudo install', install_lb)
 
   self.assertIn(button_sub_sha, revoke)
   self.assertIn(lightbar_sub_sha, revoke)
   self.assertIn(button_sub.decode().strip(), revoke)
   self.assertIn(lightbar_sub.decode().strip(), revoke)
+  self.assertIn('mktemp -d /run/rog-helper-udev.XXXXXX', revoke)
+  self.assertNotIn('sudo install', revoke)
   self.assertNotIn('$plugin_dir/scripts/$rule_name', revoke)
+  self.assertIn("\nelse\n    echo 'Note: setfacl", revoke)
+  self.assertNotIn('\nelse:\n    echo', revoke)
 
  def test_login_lighting_defaults_validation_and_unlock_readback(self):
   with tempfile.TemporaryDirectory() as tmp:

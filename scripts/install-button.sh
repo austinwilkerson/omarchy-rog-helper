@@ -8,29 +8,33 @@ expected_rule_sha256="aceafa43e42b257a2c8bc9364c1a9bee8d7b246bb98ef705a290d1220c
   exit 1
 }
 [[ "$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)" == *GZ302EA* ]] || { echo 'Only GZ302EA button mapping has been verified.' >&2; exit 1; }
-# Stage pinned reviewed udev rule bytes in a private temp directory and verify SHA-256 before root install.
-tmp_dir="$(mktemp -d)"
-chmod 700 "$tmp_dir"
-trap 'rm -rf "$tmp_dir"' EXIT
-staged_rule="$tmp_dir/70-rog-helper-button.rules"
-cat > "$staged_rule" <<'RULES'
-# Only the GZ302EA WMI hotkey source, accessible to the active local seat.
-ACTION!="remove", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Asus WMI hotkeys", ATTR{[dmi/id]product_name}=="*GZ302EA*", TAG+="uaccess"
-RULES
-[[ "$(sha256sum "$staged_rule" | awk '{print $1}')" == "$expected_rule_sha256" ]] || {
-  echo 'Staged button udev rule checksum mismatch.' >&2
-  exit 1
-}
 if [[ -f "$plugin_dir/scripts/70-rog-helper-button.rules" ]]; then
   [[ "$(sha256sum "$plugin_dir/scripts/70-rog-helper-button.rules" | awk '{print $1}')" == "$expected_rule_sha256" ]] || {
     echo 'Installed plugin button udev rule differs from reviewed snapshot.' >&2
     exit 1
   }
 fi
+# Stage and verify pinned reviewed udev rule bytes inside root-owned staging before installing or reloading.
 # No group membership, sudo policy or Hyprland input changes.
-sudo install -m 644 "$staged_rule" /etc/udev/rules.d/70-rog-helper-button.rules
-sudo udevadm control --reload-rules
-sudo udevadm trigger --subsystem-match=input --action=change
+sudo bash -euo pipefail -c '
+  expected_sha256="$1"
+  dest="$2"
+  root_tmp="$(mktemp -d /run/rog-helper-udev.XXXXXX)"
+  chmod 700 "$root_tmp"
+  trap '\''rm -rf -- "$root_tmp"'\'' EXIT
+  staged_rule="$root_tmp/70-rog-helper-button.rules"
+  cat > "$staged_rule"
+  [[ "$(sha256sum "$staged_rule" | awk '\''{print $1}'\'')" == "$expected_sha256" ]] || {
+    echo "Root-staged button udev rule checksum mismatch." >&2
+    exit 1
+  }
+  install -Dm 644 "$staged_rule" "$dest"
+  udevadm control --reload-rules
+  udevadm trigger --subsystem-match=input --action=change
+' _ "$expected_rule_sha256" /etc/udev/rules.d/70-rog-helper-button.rules <<'RULES'
+# Only the GZ302EA WMI hotkey source, accessible to the active local seat.
+ACTION!="remove", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Asus WMI hotkeys", ATTR{[dmi/id]product_name}=="*GZ302EA*", TAG+="uaccess"
+RULES
 mkdir -p "$config_dir/systemd/user"
 python3 -B - "$plugin_dir" "$config_dir/systemd/user" <<'PYTHON'
 import sys
