@@ -3,6 +3,7 @@
 import concurrent.futures
 from contextlib import contextmanager
 import glob
+import hashlib
 import html
 import json
 import os
@@ -369,6 +370,37 @@ def charge_limit_available():
 LOGIN_SETTINGS = STATE_DIR / 'login-lighting.json'
 LOGIN_RESTORE = STATE_DIR / 'login-lighting-restore.json'
 UNLOCK_LIGHTING_WRITER = Path('/usr/local/libexec/rog-helper-write-unlock-lighting')
+UNLOCK_LIGHTING_WRITER_SHA256 = '47bf777bf5e0146051c3c459eb4d1af3d1f74d1b2450f67a89a98681f5109641'
+
+
+def verify_unlock_lighting_writer(path=None, require_root=True):
+    target = UNLOCK_LIGHTING_WRITER if path is None else Path(path)
+    try:
+        fd = os.open(str(target), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if require_root and st.st_uid != 0:
+            return False
+        if st.st_mode & 0o022:
+            return False
+        if st.st_size > 16384:
+            return False
+        with os.fdopen(fd, 'rb') as handle:
+            fd = -1
+            data = handle.read(16385)
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    return hashlib.sha256(data).hexdigest() == UNLOCK_LIGHTING_WRITER_SHA256
 UNLOCK_LIGHTING_CONFIG = Path('/etc/rog-helper/unlock-lighting')
 UNLOCK_LEVEL_TO_BRIGHTNESS = {'off': '0', 'low': '1', 'medium': '2', 'high': '3'}
 BRIGHTNESS_TO_UNLOCK_LEVEL = {v: k for k, v in UNLOCK_LEVEL_TO_BRIGHTNESS.items()}
@@ -413,7 +445,7 @@ def login_lighting():
     palette = read('/var/lib/omarchy/login/colors') or ''
     accent = re.search(r'^accent=(#[0-9a-fA-F]{6})$', palette, re.M)
     settings['logo'] = accent[1].lower() if accent else '#a8cd76'
-    settings['unlockHelperInstalled'] = UNLOCK_LIGHTING_WRITER.is_file()
+    settings['unlockHelperInstalled'] = verify_unlock_lighting_writer()
     settings['unlockApplied'] = unlock_lighting_applied()
     return settings
 
@@ -473,8 +505,8 @@ def login_lighting_action(kind, values):
                 if not re.fullmatch('#[0-9a-fA-F]{6}', kb_color):
                     raise ValueError('Keyboard color is unavailable')
                 color = kb_color[1:].lower()
-            if not UNLOCK_LIGHTING_WRITER.is_file():
-                raise RuntimeError('Disk unlock lighting needs its system helper installed')
+            if not verify_unlock_lighting_writer():
+                raise RuntimeError('Disk unlock lighting helper is missing or differs from the reviewed snapshot')
             command = ['/usr/bin/pkexec', str(UNLOCK_LIGHTING_WRITER), level, color]
             subprocess.run(['/usr/bin/omarchy-shell', '-q', 'omarchy.polkit', 'expect',
                             ' '.join(command[1:]), 'Save ROG Helper keyboard lighting for disk unlock'],

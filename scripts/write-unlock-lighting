@@ -1,12 +1,43 @@
 #!/bin/bash
-set -eu
+set -euo pipefail
 [[ $# == 2 && $1 =~ ^(off|low|medium|high)$ && $2 =~ ^(logo|[0-9a-fA-F]{6})$ ]] || exit 2
 dir=/etc/rog-helper
-install -d "$dir"
+target="$dir/unlock-lighting"
+created_dir=0
+had_prev=0
+backup=""
+tmp=""
+if [[ ! -d "$dir" ]]; then
+  install -d -m 755 "$dir"
+  created_dir=1
+fi
+cleanup() {
+  rm -f -- "$tmp" "$backup"
+}
+rollback() {
+  if [[ $had_prev -eq 1 && -n "$backup" && -f "$backup" ]]; then
+    mv -f -- "$backup" "$target" 2>/dev/null || true
+    sync -f "$dir" 2>/dev/null || true
+  else
+    rm -f -- "$target" 2>/dev/null || true
+    if [[ $created_dir -eq 1 ]]; then
+      rmdir -- "$dir" 2>/dev/null || true
+    fi
+  fi
+}
+trap cleanup EXIT
+if [[ -f "$target" ]]; then
+  backup=$(mktemp "$dir/.rog-keyboard-bak.XXXXXX")
+  cp -p -- "$target" "$backup"
+  had_prev=1
+fi
 tmp=$(mktemp "$dir/.rog-keyboard.XXXXXX")
-trap 'rm -f -- "$tmp"' EXIT
 printf '%s %s\n' "$1" "$2" > "$tmp"
 chmod 0644 "$tmp"
-mv -f -- "$tmp" "$dir/unlock-lighting"
+mv -f -- "$tmp" "$target"
+tmp=""
 sync -f "$dir"
-exec /usr/bin/omarchy-boot-rebuild linux-omarchy
+if ! /usr/bin/omarchy-boot-rebuild linux-omarchy; then
+  rollback
+  exit 1
+fi

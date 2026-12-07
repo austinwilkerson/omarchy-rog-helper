@@ -315,18 +315,22 @@ class Validation(unittest.TestCase):
   self.assertNotIn('\nelse:\n    echo', revoke)
 
  def test_login_lighting_defaults_validation_and_unlock_readback(self):
+  scripts = Path(__file__).resolve().parents[1]/'scripts'
+  writer_bytes = (scripts/'write-unlock-lighting').read_bytes()
   with tempfile.TemporaryDirectory() as tmp:
    state = Path(tmp)/'state'
    state.mkdir()
    login_cfg = state/'login-lighting.json'
    unlock_cfg = Path(tmp)/'unlock-lighting'
    writer = Path(tmp)/'write-unlock-lighting'
-   writer.write_text('#!/bin/bash\n')
+   writer.write_bytes(writer_bytes)
+   writer.chmod(0o755)
    login_cfg.write_text('{bad json')
    unlock_cfg.write_text('medium FF7700\n')
    with (mock.patch.object(backend, 'LOGIN_SETTINGS', login_cfg),
          mock.patch.object(backend, 'UNLOCK_LIGHTING_CONFIG', unlock_cfg),
          mock.patch.object(backend, 'UNLOCK_LIGHTING_WRITER', writer),
+         mock.patch.object(backend, 'verify_unlock_lighting_writer', side_effect=lambda p=None: backend.verify_unlock_lighting_writer.__wrapped__(p, require_root=False) if hasattr(backend.verify_unlock_lighting_writer, '__wrapped__') else True),
          mock.patch.object(backend, 'keyboard_theme_lock', lambda: contextlib.nullcontext())):
     info = backend.login_lighting()
     self.assertEqual((info['brightness'], info['mode'], info['custom']), ('2', 'desktop', '#ffffff'))
@@ -343,6 +347,9 @@ class Validation(unittest.TestCase):
      backend.action(['login-setting', 'custom', 'not-a-color'])
 
  def test_login_sync_unlock_passes_validated_args_and_handles_missing_helper(self):
+  scripts = Path(__file__).resolve().parents[1]/'scripts'
+  writer_bytes = (scripts/'write-unlock-lighting').read_bytes()
+  real_verify = backend.verify_unlock_lighting_writer
   with tempfile.TemporaryDirectory() as tmp:
    login_cfg = Path(tmp)/'login-lighting.json'
    login_cfg.write_text(json.dumps({'brightness': '2', 'mode': 'custom', 'custom': '#ff7700'}))
@@ -353,14 +360,157 @@ class Validation(unittest.TestCase):
     return mock.Mock(returncode=0, stdout='', stderr='')
    with (mock.patch.object(backend, 'LOGIN_SETTINGS', login_cfg),
          mock.patch.object(backend, 'UNLOCK_LIGHTING_WRITER', writer),
+         mock.patch.object(backend, 'verify_unlock_lighting_writer', side_effect=lambda p=None: real_verify(p, require_root=False)),
          mock.patch.object(backend, 'keyboard_theme_lock', lambda: contextlib.nullcontext()),
          mock.patch.object(backend.subprocess, 'run', side_effect=fake_run)):
     with self.assertRaises(RuntimeError):
      backend.action(['login-sync-unlock'])
-    writer.write_text('#!/bin/bash\n')
+    # Tampered helper is rejected before pkexec.
+    writer.write_text('#!/bin/bash\necho tampered\n')
+    writer.chmod(0o755)
+    with self.assertRaises(RuntimeError):
+     backend.action(['login-sync-unlock'])
+    self.assertEqual(calls, [])
+    # Exact reviewed helper passes verification and runs via pkexec.
+    writer.write_bytes(writer_bytes)
+    writer.chmod(0o755)
     result = backend.action(['login-sync-unlock'])
     self.assertIn('next startup', result)
     self.assertEqual(calls[-1], ['/usr/bin/pkexec', str(writer), 'medium', 'ff7700'])
+
+ def test_verify_unlock_lighting_writer_rejects_tampered_symlink_writable_and_non_root(self):
+  scripts = Path(__file__).resolve().parents[1]/'scripts'
+  writer_bytes = (scripts/'write-unlock-lighting').read_bytes()
+  with tempfile.TemporaryDirectory() as tmp:
+   valid = Path(tmp)/'valid'
+   valid.write_bytes(writer_bytes)
+   valid.chmod(0o755)
+   self.assertTrue(backend.verify_unlock_lighting_writer(valid, require_root=False))
+   if os.geteuid() != 0:
+    self.assertFalse(backend.verify_unlock_lighting_writer(valid, require_root=True))
+   link = Path(tmp)/'link'
+   link.symlink_to(valid)
+   self.assertFalse(backend.verify_unlock_lighting_writer(link, require_root=False))
+   valid.chmod(0o775)
+   self.assertFalse(backend.verify_unlock_lighting_writer(valid, require_root=False))
+   valid.chmod(0o755)
+   tampered = Path(tmp)/'tampered'
+   tampered.write_bytes(writer_bytes + b'\n')
+   tampered.chmod(0o755)
+   self.assertFalse(backend.verify_unlock_lighting_writer(tampered, require_root=False))
+
+ def test_unlock_lighting_scripts_pin_reviewed_bytes_and_root_staging(self):
+  import hashlib, re
+  scripts = Path(__file__).resolve().parents[1]/'scripts'
+  writer_bytes = (scripts/'write-unlock-lighting').read_bytes()
+  writer_sha = hashlib.sha256(writer_bytes).hexdigest()
+  installer = (scripts/'install-unlock-lighting.sh').read_text()
+
+  self.assertEqual(backend.UNLOCK_LIGHTING_WRITER_SHA256, writer_sha)
+  self.assertIn(writer_sha, installer)
+  self.assertIn('mktemp -d /run/rog-helper-unlock.XXXXXX', installer)
+  self.assertNotIn('sudo install', installer)
+  self.assertIn(writer_bytes.decode().strip(), installer)
+
+  for var, tag in [('expected_writer_sha256', 'WRITER'),
+                   ('expected_hook_sha256', 'HOOK'),
+                   ('expected_install_sha256', 'INSTALL'),
+                   ('expected_conf_sha256', 'CONF')]:
+   m_sha = re.search(rf'{var}="([0-9a-f]{{64}})"', installer)
+   m_body = re.search(rf"cat > \"\$root_tmp/[^\"]+\" <<'{tag}'\n(.*?)\n{tag}\n", installer, re.S)
+   self.assertIsNotNone(m_sha, f'missing {var}')
+   self.assertIsNotNone(m_body, f'missing {tag} heredoc')
+   self.assertEqual(hashlib.sha256((m_body.group(1) + '\n').encode()).hexdigest(), m_sha.group(1))
+
+ def test_write_unlock_lighting_rolls_back_on_rebuild_failure(self):
+  import subprocess
+  scripts = Path(__file__).resolve().parents[1]/'scripts'
+  raw = (scripts/'write-unlock-lighting').read_text()
+  with tempfile.TemporaryDirectory() as tmp:
+   root = Path(tmp)
+   etc_dir = root/'etc-rog-helper'
+   fail_bin = root/'fail-rebuild'
+   fail_bin.write_text('#!/bin/bash\nexit 1\n')
+   fail_bin.chmod(0o755)
+   ok_bin = root/'ok-rebuild'
+   ok_bin.write_text('#!/bin/bash\nexit 0\n')
+   ok_bin.chmod(0o755)
+
+   failing = root/'writer-fail'
+   failing.write_text(raw.replace('dir=/etc/rog-helper', f'dir={etc_dir}').replace('/usr/bin/omarchy-boot-rebuild', str(fail_bin)))
+   failing.chmod(0o755)
+
+   # 1) Absent prior config: failure removes both file and newly created directory.
+   res = subprocess.run([str(failing), 'medium', 'ff7700'], capture_output=True, text=True)
+   self.assertNotEqual(res.returncode, 0)
+   self.assertFalse(etc_dir.exists())
+
+   # 2) Existing prior config: failure restores exact previous contents.
+   etc_dir.mkdir(mode=0o755)
+   cfg = etc_dir/'unlock-lighting'
+   cfg.write_text('high logo\n')
+   res = subprocess.run([str(failing), 'low', '112233'], capture_output=True, text=True)
+   self.assertNotEqual(res.returncode, 0)
+   self.assertEqual(cfg.read_text(), 'high logo\n')
+   self.assertEqual([p.name for p in etc_dir.iterdir()], ['unlock-lighting'])
+
+   # 3) Success writes new config and leaves no temp/backup files.
+   passing = root/'writer-ok'
+   passing.write_text(raw.replace('dir=/etc/rog-helper', f'dir={etc_dir}').replace('/usr/bin/omarchy-boot-rebuild', str(ok_bin)))
+   passing.chmod(0o755)
+   res = subprocess.run([str(passing), 'low', '112233'], capture_output=True, text=True)
+   self.assertEqual(res.returncode, 0, res.stderr)
+   self.assertEqual(cfg.read_text(), 'low 112233\n')
+   self.assertEqual([p.name for p in etc_dir.iterdir()], ['unlock-lighting'])
+
+ def test_install_unlock_lighting_rolls_back_on_rebuild_failure(self):
+  import re, subprocess
+  scripts = Path(__file__).resolve().parents[1]/'scripts'
+  installer = (scripts/'install-unlock-lighting.sh').read_text()
+  m_block = re.search(r"<<'ROOT_INSTALL'\n(.*?)\nROOT_INSTALL\n", installer, re.S)
+  self.assertIsNotNone(m_block)
+  shas = {k: re.search(rf'{k}="([0-9a-f]{{64}})"', installer).group(1)
+          for k in ('expected_writer_sha256', 'expected_hook_sha256', 'expected_install_sha256', 'expected_conf_sha256')}
+
+  with tempfile.TemporaryDirectory() as tmp:
+   root = Path(tmp)
+   for sub in ('run', 'usr/local/libexec', 'etc/initcpio/hooks', 'etc/initcpio/install', 'etc/mkinitcpio.conf.d', 'etc/systemd/system'):
+    (root/sub).mkdir(parents=True, exist_ok=True)
+   # Pre-existing config to verify restore on rollback.
+   (root/'etc/rog-helper').mkdir(parents=True)
+   prior_cfg = root/'etc/rog-helper/unlock-lighting'
+   prior_cfg.write_text('off logo\n')
+   fail_bin = root/'fail-rebuild'
+   fail_bin.write_text('#!/bin/bash\nexit 1\n')
+   fail_bin.chmod(0o755)
+
+   sandbox_script = m_block.group(1)
+   for orig, repl in [
+    ('/run/rog-helper-unlock.XXXXXX', f'{root}/run/rog-helper-unlock.XXXXXX'),
+    ('/usr/local/libexec', f'{root}/usr/local/libexec'),
+    ('/etc/initcpio', f'{root}/etc/initcpio'),
+    ('/etc/mkinitcpio.conf.d', f'{root}/etc/mkinitcpio.conf.d'),
+    ('/etc/rog-helper', f'{root}/etc/rog-helper'),
+    ('/etc/systemd/system', f'{root}/etc/systemd/system'),
+    ('/usr/bin/omarchy-boot-rebuild', str(fail_bin)),
+   ]:
+    sandbox_script = sandbox_script.replace(orig, repl)
+
+   res = subprocess.run(
+    ['bash', '-euo', 'pipefail', '-s', '--',
+     shas['expected_writer_sha256'], shas['expected_hook_sha256'],
+     shas['expected_install_sha256'], shas['expected_conf_sha256'],
+     'testuser', str(root), str(root)],
+    input=sandbox_script, capture_output=True, text=True,
+   )
+   self.assertNotEqual(res.returncode, 0)
+   # Newly installed files are all removed on rollback.
+   self.assertFalse((root/'usr/local/libexec/rog-helper-write-unlock-lighting').exists())
+   self.assertFalse((root/'etc/initcpio/hooks/rog-z13-keyboard').exists())
+   self.assertFalse((root/'etc/initcpio/install/rog-z13-keyboard').exists())
+   self.assertFalse((root/'etc/mkinitcpio.conf.d/zz-rog-z13-keyboard.conf').exists())
+   # Pre-existing config is restored untouched.
+   self.assertEqual(prior_cfg.read_text(), 'off logo\n')
 
  def test_login_boot_and_restore_round_trip(self):
   with tempfile.TemporaryDirectory() as tmp:
