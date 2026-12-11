@@ -27,32 +27,29 @@ for candidate in "$plugin_dir/scripts/write-unlock-lighting" "$installed_dir/scr
 done
 
 # Stage and verify all pinned helper and initcpio files in root-owned staging,
-# and roll back every system change if omarchy-boot-rebuild fails.
+# derive target identity from the authenticated sudo user, and roll back both
+# system config and boot artifacts if omarchy-boot-rebuild fails.
 sudo bash -euo pipefail -s -- \
   "$expected_writer_sha256" \
   "$expected_hook_sha256" \
   "$expected_install_sha256" \
-  "$expected_conf_sha256" \
-  "$USER" \
-  "$HOME" \
-  "$installed_dir" <<'ROOT_INSTALL'
+  "$expected_conf_sha256" <<'ROOT_INSTALL'
 expected_writer_sha256="$1"
 expected_hook_sha256="$2"
 expected_install_sha256="$3"
 expected_conf_sha256="$4"
-target_user="$5"
-target_home="$6"
-target_installed_dir="$7"
 
 root_tmp="$(mktemp -d /run/rog-helper-unlock.XXXXXX)"
 chmod 700 "$root_tmp"
 backup_dir="$root_tmp/backup"
-mkdir -p "$backup_dir"
+boot_backup_dir="$root_tmp/boot-backup"
+mkdir -p "$backup_dir" "$boot_backup_dir"
 
 committed=0
 systemd_touched=0
 created_rog_dir=0
 created_dropin_dir=0
+boot_rebuild_started=0
 tracked_files=(
   /usr/local/libexec/rog-helper-write-unlock-lighting
   /etc/initcpio/hooks/rog-z13-keyboard
@@ -64,6 +61,50 @@ tracked_files=(
 
 backup_key() {
   printf '%s' "$1" | tr '/' '_'
+}
+
+snapshot_boot_artifacts() {
+  local nullglob_was_set=0 path key
+  shopt -q nullglob && nullglob_was_set=1
+  shopt -s nullglob
+  : > "$boot_backup_dir/manifest.txt"
+  for path in /boot/initramfs-linux-omarchy*.img /boot/EFI/Linux/*linux-omarchy*.efi; do
+    [[ -f "$path" && ! -L "$path" ]] || continue
+    key="$(backup_key "$path")"
+    cp -p -- "$path" "$boot_backup_dir/$key.data"
+    printf '%s\n' "$path" >> "$boot_backup_dir/manifest.txt"
+  done
+  [[ $nullglob_was_set -eq 1 ]] || shopt -u nullglob
+}
+
+restore_boot_artifacts() {
+  local nullglob_was_set=0 path key tmp_restore
+  shopt -q nullglob && nullglob_was_set=1
+  shopt -s nullglob
+  if [[ -f "$boot_backup_dir/manifest.txt" ]]; then
+    # Remove any newly created linux-omarchy boot artifacts not in the pre-run snapshot.
+    for path in /boot/initramfs-linux-omarchy*.img /boot/EFI/Linux/*linux-omarchy*.efi; do
+      [[ -e "$path" || -L "$path" ]] || continue
+      if ! grep -Fxq -- "$path" "$boot_backup_dir/manifest.txt"; then
+        rm -f -- "$path" 2>/dev/null || true
+      fi
+    done
+    # Restore every previously present boot artifact.
+    while IFS= read -r path; do
+      [[ -n "$path" ]] || continue
+      key="$(backup_key "$path")"
+      if [[ -f "$boot_backup_dir/$key.data" ]]; then
+        tmp_restore="${path}.rog-helper-restore.$$"
+        if cp -p -- "$boot_backup_dir/$key.data" "$tmp_restore" 2>/dev/null; then
+          mv -f -- "$tmp_restore" "$path" 2>/dev/null || rm -f -- "$tmp_restore" 2>/dev/null || true
+        else
+          cp -p -- "$boot_backup_dir/$key.data" "$path" 2>/dev/null || true
+        fi
+      fi
+    done < "$boot_backup_dir/manifest.txt"
+    sync 2>/dev/null || true
+  fi
+  [[ $nullglob_was_set -eq 1 ]] || shopt -u nullglob
 }
 
 rollback() {
@@ -85,6 +126,12 @@ rollback() {
   if [[ $systemd_touched -eq 1 ]]; then
     systemctl daemon-reload 2>/dev/null || true
   fi
+  if [[ $boot_rebuild_started -eq 1 ]]; then
+    restore_boot_artifacts
+    if ! /usr/bin/omarchy-boot-rebuild linux-omarchy >/dev/null 2>&1; then
+      restore_boot_artifacts
+    fi
+  fi
 }
 
 cleanup() {
@@ -101,6 +148,68 @@ verify_staged() {
     echo "Root-staged $label checksum mismatch." >&2
     exit 1
   }
+}
+
+build_systemd_dropin() {
+  local output_file="$1"
+  python3 -B - "$output_file" <<'DROPIN_GEN'
+import os
+import pwd
+import re
+import stat
+import sys
+from pathlib import Path
+
+output_file = Path(sys.argv[1])
+sudo_user = os.environ.get('SUDO_USER', '')
+if not sudo_user or sudo_user == 'root' or not re.fullmatch(r'[a-z_][a-z0-9_-]*', sudo_user):
+    raise SystemExit('Could not derive a valid non-root SUDO_USER for the systemd drop-in.')
+
+try:
+    pw = pwd.getpwnam(sudo_user)
+except KeyError:
+    raise SystemExit(f'Authenticated SUDO_USER {sudo_user!r} not found in passwd database.')
+
+sudo_uid_raw = os.environ.get('SUDO_UID', '')
+if sudo_uid_raw:
+    if not sudo_uid_raw.isdigit() or int(sudo_uid_raw) != pw.pw_uid:
+        raise SystemExit('SUDO_UID does not match passwd entry for SUDO_USER.')
+if pw.pw_uid == 0:
+    raise SystemExit('Refusing to target root account for login keyboard lighting.')
+
+home_str = pw.pw_dir
+if not home_str.startswith('/') or any(ord(c) < 0x20 or ord(c) == 0x7f for c in home_str):
+    raise SystemExit('Invalid home directory in passwd database.')
+home_path = Path(home_str)
+if home_path.is_symlink() or not home_path.is_dir():
+    raise SystemExit('Target user home directory must be a real directory.')
+home_st = os.lstat(home_path)
+if home_st.st_uid != pw.pw_uid:
+    raise SystemExit('Target user home directory is not owned by SUDO_USER.')
+
+backend_path = home_path / '.config' / 'omarchy' / 'plugins' / 'rog-helper' / 'backend.py'
+if backend_path.is_symlink() or not backend_path.is_file():
+    raise SystemExit('Installed ROG Helper backend.py not found under target user home.')
+backend_st = os.lstat(backend_path)
+if not stat.S_ISREG(backend_st.st_mode) or backend_st.st_uid != pw.pw_uid:
+    raise SystemExit('Installed ROG Helper backend.py must be a regular file owned by SUDO_USER.')
+
+def encode_systemd_value(value):
+    if any(ord(c) < 0x20 or ord(c) == 0x7f for c in value):
+        raise SystemExit('Control characters are not allowed in systemd unit values.')
+    return value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%')
+
+enc_home = encode_systemd_value(str(home_path))
+enc_backend = encode_systemd_value(str(backend_path))
+unit = (
+    '[Service]\n'
+    f'User={sudo_user}\n'
+    f'Environment="HOME={enc_home}"\n'
+    'ExecStart=\n'
+    f'ExecStart=/usr/bin/python3 -B "{enc_backend}" login-boot\n'
+)
+output_file.write_text(unit, encoding='utf-8')
+DROPIN_GEN
 }
 
 cat > "$root_tmp/write-unlock-lighting" <<'WRITER'
@@ -203,18 +312,14 @@ HOOKS=("${_rog_hooks[@]}")
 unset _rog_hooks _rog_hook
 CONF
 
-cat > "$root_tmp/10-rog-helper.conf" <<DROPIN
-[Service]
-User=$target_user
-Environment=HOME=$target_home
-ExecStart=
-ExecStart=/usr/bin/python3 -B $target_installed_dir/backend.py login-boot
-DROPIN
-
 verify_staged "$root_tmp/write-unlock-lighting" "$expected_writer_sha256" "unlock-lighting helper"
 verify_staged "$root_tmp/rog-z13-keyboard.hook" "$expected_hook_sha256" "initcpio hook"
 verify_staged "$root_tmp/rog-z13-keyboard.install" "$expected_install_sha256" "initcpio install script"
 verify_staged "$root_tmp/zz-rog-z13-keyboard.conf" "$expected_conf_sha256" "mkinitcpio drop-in"
+
+if [[ -f /etc/systemd/system/z13-login-keyboard-light.service ]]; then
+  build_systemd_dropin "$root_tmp/10-rog-helper.conf"
+fi
 
 for path in "${tracked_files[@]}"; do
   key="$(backup_key "$path")"
@@ -225,6 +330,8 @@ for path in "${tracked_files[@]}"; do
     : > "$backup_dir/$key.absent"
   fi
 done
+
+snapshot_boot_artifacts
 
 [[ -d /etc/rog-helper ]] || created_rog_dir=1
 install -d -m 755 /usr/local/libexec /etc/rog-helper /etc/initcpio/hooks /etc/initcpio/install /etc/mkinitcpio.conf.d
@@ -248,6 +355,7 @@ if [[ -f /etc/systemd/system/z13-login-keyboard-light.service ]]; then
   systemctl daemon-reload
 fi
 
+boot_rebuild_started=1
 /usr/bin/omarchy-boot-rebuild linux-omarchy
 committed=1
 ROOT_INSTALL

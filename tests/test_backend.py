@@ -467,6 +467,9 @@ class Validation(unittest.TestCase):
   import re, subprocess
   scripts = Path(__file__).resolve().parents[1]/'scripts'
   installer = (scripts/'install-unlock-lighting.sh').read_text()
+  self.assertNotIn('"$USER"', installer)
+  self.assertNotIn('"$HOME"', installer)
+  self.assertNotIn('"$installed_dir" <<', installer)
   m_block = re.search(r"<<'ROOT_INSTALL'\n(.*?)\nROOT_INSTALL\n", installer, re.S)
   self.assertIsNotNone(m_block)
   shas = {k: re.search(rf'{k}="([0-9a-f]{{64}})"', installer).group(1)
@@ -474,19 +477,30 @@ class Validation(unittest.TestCase):
 
   with tempfile.TemporaryDirectory() as tmp:
    root = Path(tmp)
-   for sub in ('run', 'usr/local/libexec', 'etc/initcpio/hooks', 'etc/initcpio/install', 'etc/mkinitcpio.conf.d', 'etc/systemd/system'):
+   for sub in ('run', 'boot/EFI/Linux', 'usr/local/libexec', 'etc/initcpio/hooks', 'etc/initcpio/install', 'etc/mkinitcpio.conf.d', 'etc/systemd/system'):
     (root/sub).mkdir(parents=True, exist_ok=True)
-   # Pre-existing config to verify restore on rollback.
+   # Pre-existing config and boot images to verify full restore on rollback.
    (root/'etc/rog-helper').mkdir(parents=True)
    prior_cfg = root/'etc/rog-helper/unlock-lighting'
    prior_cfg.write_text('off logo\n')
+   prior_img = root/'boot/initramfs-linux-omarchy.img'
+   prior_img.write_bytes(b'prior-working-initramfs')
+   prior_uki = root/'boot/EFI/Linux/omarchy_linux-omarchy.efi'
+   prior_uki.write_bytes(b'prior-working-uki')
+   # Simulate omarchy-boot-rebuild mutating boot artifacts before failing.
    fail_bin = root/'fail-rebuild'
-   fail_bin.write_text('#!/bin/bash\nexit 1\n')
+   fail_bin.write_text(
+    '#!/bin/bash\n'
+    f'printf "mutated-initramfs" > "{prior_img}"\n'
+    f'printf "unexpected-new-img" > "{root}/boot/initramfs-linux-omarchy-extra.img"\n'
+    'exit 1\n'
+   )
    fail_bin.chmod(0o755)
 
    sandbox_script = m_block.group(1)
    for orig, repl in [
     ('/run/rog-helper-unlock.XXXXXX', f'{root}/run/rog-helper-unlock.XXXXXX'),
+    ('/boot/', f'{root}/boot/'),
     ('/usr/local/libexec', f'{root}/usr/local/libexec'),
     ('/etc/initcpio', f'{root}/etc/initcpio'),
     ('/etc/mkinitcpio.conf.d', f'{root}/etc/mkinitcpio.conf.d'),
@@ -499,8 +513,7 @@ class Validation(unittest.TestCase):
    res = subprocess.run(
     ['bash', '-euo', 'pipefail', '-s', '--',
      shas['expected_writer_sha256'], shas['expected_hook_sha256'],
-     shas['expected_install_sha256'], shas['expected_conf_sha256'],
-     'testuser', str(root), str(root)],
+     shas['expected_install_sha256'], shas['expected_conf_sha256']],
     input=sandbox_script, capture_output=True, text=True,
    )
    self.assertNotEqual(res.returncode, 0)
@@ -509,8 +522,49 @@ class Validation(unittest.TestCase):
    self.assertFalse((root/'etc/initcpio/hooks/rog-z13-keyboard').exists())
    self.assertFalse((root/'etc/initcpio/install/rog-z13-keyboard').exists())
    self.assertFalse((root/'etc/mkinitcpio.conf.d/zz-rog-z13-keyboard.conf').exists())
-   # Pre-existing config is restored untouched.
+   # Pre-existing config and boot artifacts are restored untouched.
    self.assertEqual(prior_cfg.read_text(), 'off logo\n')
+   self.assertEqual(prior_img.read_bytes(), b'prior-working-initramfs')
+   self.assertEqual(prior_uki.read_bytes(), b'prior-working-uki')
+   self.assertFalse((root/'boot/initramfs-linux-omarchy-extra.img').exists())
+
+ def test_install_unlock_lighting_derives_sudo_user_and_encodes_dropin(self):
+  import pwd, re, subprocess
+  scripts = Path(__file__).resolve().parents[1]/'scripts'
+  installer = (scripts/'install-unlock-lighting.sh').read_text()
+  m_gen = re.search(r"<<'DROPIN_GEN'\n(.*?)\nDROPIN_GEN\n", installer, re.S)
+  self.assertIsNotNone(m_gen)
+  gen_code = m_gen.group(1)
+
+  with tempfile.TemporaryDirectory() as tmp:
+   out = Path(tmp)/'10-rog-helper.conf'
+   # Missing or root SUDO_USER must be rejected.
+   for bad_user in ('', 'root', 'bad user', 'evil\nExecStart=/bin/sh'):
+    env = {'PATH': os.environ.get('PATH', ''), 'SUDO_USER': bad_user}
+    res = subprocess.run(['python3', '-B', '-', str(out)], input=gen_code, env=env, capture_output=True, text=True)
+    self.assertNotEqual(res.returncode, 0)
+    self.assertFalse(out.exists())
+
+   # Valid SUDO_USER with special characters in home path encodes % and quotes safely.
+   special_home = Path(tmp)/'user 100% "home"'
+   plugin_dir = special_home/'.config/omarchy/plugins/rog-helper'
+   plugin_dir.mkdir(parents=True)
+   (plugin_dir/'backend.py').write_text('# stub\n')
+   uid = os.geteuid()
+   harness = (
+    'import pwd, types\n'
+    f'pwd.getpwnam = lambda u: types.SimpleNamespace(pw_name=u, pw_uid={uid}, pw_dir={str(special_home)!r})\n'
+    + gen_code
+   )
+   env = {'PATH': os.environ.get('PATH', ''), 'SUDO_USER': 'alice', 'SUDO_UID': str(uid), 'HOME': '/attacker/ignored'}
+   res = subprocess.run(['python3', '-B', '-', str(out)], input=harness, env=env, capture_output=True, text=True)
+   self.assertEqual(res.returncode, 0, res.stderr)
+   content = out.read_text()
+   self.assertIn('User=alice\n', content)
+   self.assertNotIn('/attacker/ignored', content)
+   self.assertIn('100%% \\"home\\"', content)
+   self.assertIn('Environment="HOME=', content)
+   self.assertIn('ExecStart=/usr/bin/python3 -B "', content)
 
  def test_login_boot_and_restore_round_trip(self):
   with tempfile.TemporaryDirectory() as tmp:
