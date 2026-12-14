@@ -522,6 +522,83 @@ class Validation(unittest.TestCase):
    self.assertEqual(cfg.read_text(), 'low 112233\n')
    self.assertEqual([p.name for p in etc_dir.iterdir()], ['unlock-lighting'])
    self.assertEqual(list((store/'tmp').iterdir()), [])
+   self.assertEqual(list(run_dir.iterdir()), [])
+
+ def test_write_unlock_lighting_retains_recovery_data_when_restore_fails(self):
+  import subprocess
+  scripts = Path(__file__).resolve().parents[1]/'scripts'
+  raw = (scripts/'write-unlock-lighting').read_text()
+  with tempfile.TemporaryDirectory() as tmp:
+   root = Path(tmp)
+   etc_dir = root/'etc-rog-helper'
+   run_dir = root/'run'
+   boot_dir = root/'boot'
+   efi_boot = root/'efi-boot'
+   store = root/'var/lib/omarchy/boot'
+   for sub in (etc_dir, run_dir, boot_dir/'EFI/Linux', efi_boot/'EFI/Linux', efi_boot/'loader/entries',
+               store/'images/linux-omarchy-prev11111111', store/'current', store/'published', store/'tmp'):
+    sub.mkdir(parents=True, exist_ok=True)
+   (etc_dir/'unlock-lighting').write_text('high logo\n')
+   prev_img_dir = store/'images/linux-omarchy-prev11111111'
+   (prev_img_dir/'vmlinuz').write_bytes(b'prior-vmlinuz')
+   (prev_img_dir/'initramfs.img').write_bytes(b'prior-store-initramfs')
+   (prev_img_dir/'manifest').write_text('PKGBASE=linux-omarchy\n')
+   cur_link = store/'current/linux-omarchy'
+   cur_link.symlink_to('../images/linux-omarchy-prev11111111')
+   prev_uki = efi_boot/'EFI/Linux/omarchy-deadbeef-linux-omarchy-prev11111111.efi'
+   prev_uki.write_bytes(b'prior-efi-uki')
+
+   parts_bin = root/'boot-partitions'
+   parts_bin.write_text(f'#!/bin/bash\nprintf "%s\\t%s\\n" "{efi_boot}" "{efi_boot}"\n')
+   parts_bin.chmod(0o755)
+   fail_sync = root/'fail-sync'
+   fail_sync.write_text('#!/bin/bash\nexit 1\n')
+   fail_sync.chmod(0o755)
+   # Simulate rebuild removing prior image, flipping current to new image, then images/ becoming unwritable.
+   fail_bin = root/'fail-rebuild'
+   fail_bin.write_text(
+    '#!/bin/bash\n'
+    f'mkdir -p "{store}/images/linux-omarchy-failed999999"\n'
+    f'printf "failed-initramfs" > "{store}/images/linux-omarchy-failed999999/initramfs.img"\n'
+    f'ln -sfn "../images/linux-omarchy-failed999999" "{cur_link}"\n'
+    f'rm -rf "{prev_img_dir}"\n'
+    f'chmod 0555 "{store}/images"\n'
+    'exit 1\n'
+   )
+   fail_bin.chmod(0o755)
+
+   script_text = raw
+   for orig, repl in [
+    ('dir=/etc/rog-helper', f'dir={etc_dir}'),
+    ('boot_store=/var/lib/omarchy/boot', f'boot_store={store}'),
+    ('/run/rog-helper-write.XXXXXX', f'{run_dir}/rog-helper-write.XXXXXX'),
+    ('boot_roots=(/boot)', f'boot_roots=({boot_dir})'),
+    ('/usr/bin/omarchy-boot-partitions', str(parts_bin)),
+    ('/usr/bin/omarchy-boot-sync', str(fail_sync)),
+    ('/usr/bin/omarchy-boot-rebuild', str(fail_bin)),
+   ]:
+    script_text = script_text.replace(orig, repl)
+   failing = root/'writer-fail'
+   failing.write_text(script_text)
+   failing.chmod(0o755)
+
+   try:
+    res = subprocess.run([str(failing), 'low', '112233'], capture_output=True, text=True)
+    self.assertNotEqual(res.returncode, 0)
+    self.assertIn('rollback verification incomplete; retaining recovery data', res.stderr)
+    # Current boot entry must NOT be pointed at the missing prior image directory.
+    self.assertEqual(os.readlink(cur_link), '../images/linux-omarchy-failed999999')
+    self.assertTrue(cur_link.is_dir())
+    self.assertTrue((store/'images/linux-omarchy-failed999999/initramfs.img').is_file())
+    # Recovery copies in /var/lib/omarchy/boot/tmp and /run must be retained.
+    bak_dirs = list((store/'tmp').glob('rog-helper-bak.*'))
+    self.assertEqual(len(bak_dirs), 1)
+    self.assertEqual((bak_dirs[0]/'prev-image/initramfs.img').read_bytes(), b'prior-store-initramfs')
+    self.assertTrue((bak_dirs[0]/'boot-backup/store-prev-image.sha256').is_file())
+    run_dirs = list(run_dir.glob('rog-helper-write.*'))
+    self.assertEqual(len(run_dirs), 1)
+   finally:
+    (store/'images').chmod(0o755)
 
  def test_install_unlock_lighting_rolls_back_on_rebuild_failure(self):
   import re, subprocess
@@ -574,6 +651,7 @@ class Validation(unittest.TestCase):
    fail_bin = root/'fail-rebuild'
    fail_bin.write_text(
     '#!/bin/bash\n'
+    f'touch "{root}/rebuild-ran"\n'
     f'mkdir -p "{store}/images/linux-omarchy-failed999999"\n'
     f'printf "failed-initramfs" > "{store}/images/linux-omarchy-failed999999/initramfs.img"\n'
     f'ln -sfn "../images/linux-omarchy-failed999999" "{cur_link}"\n'
@@ -587,7 +665,15 @@ class Validation(unittest.TestCase):
    )
    fail_bin.chmod(0o755)
 
-   sandbox_script = m_block.group(1)
+   raw_block = m_block.group(1)
+   preserved = {}
+   sandbox_script = raw_block
+   for tag in ('WRITER', 'HOOK', 'INSTALL', 'CONF'):
+    m_doc = re.search(rf"(cat > \"\$root_tmp/[^\"]+\" <<'{tag}'\n.*?\n{tag}\n)", sandbox_script, re.S)
+    self.assertIsNotNone(m_doc, f'missing {tag}')
+    tok = f'__ROG_HELPER_PRESERVED_{tag}__'
+    preserved[tok] = m_doc.group(1)
+    sandbox_script = sandbox_script.replace(m_doc.group(1), tok, 1)
    for orig, repl in [
     ('boot_store=/var/lib/omarchy/boot', f'boot_store={store}'),
     ('/run/rog-helper-unlock.XXXXXX', f'{root}/run/rog-helper-unlock.XXXXXX'),
@@ -602,6 +688,8 @@ class Validation(unittest.TestCase):
     ('/usr/bin/omarchy-boot-rebuild', str(fail_bin)),
    ]:
     sandbox_script = sandbox_script.replace(orig, repl)
+   for tok, body in preserved.items():
+    sandbox_script = sandbox_script.replace(tok, body, 1)
 
    res = subprocess.run(
     ['bash', '-euo', 'pipefail', '-s', '--',
@@ -610,6 +698,7 @@ class Validation(unittest.TestCase):
     input=sandbox_script, capture_output=True, text=True,
    )
    self.assertNotEqual(res.returncode, 0)
+   self.assertTrue((root/'rebuild-ran').is_file(), res.stderr)
    # Newly installed files are all removed on rollback.
    self.assertFalse((root/'usr/local/libexec/rog-helper-write-unlock-lighting').exists())
    self.assertFalse((root/'etc/initcpio/hooks/rog-z13-keyboard').exists())
@@ -629,6 +718,105 @@ class Validation(unittest.TestCase):
    self.assertFalse((root/'boot/initramfs-linux-omarchy-extra.img').exists())
    self.assertFalse((efi_boot/'EFI/Linux/omarchy-deadbeef-linux-omarchy-failed999999.efi').exists())
    self.assertEqual(list((store/'tmp').iterdir()), [])
+   self.assertEqual(list((root/'run').iterdir()), [])
+
+ def test_install_unlock_lighting_retains_recovery_data_when_restore_fails(self):
+  import re, subprocess
+  scripts = Path(__file__).resolve().parents[1]/'scripts'
+  installer = (scripts/'install-unlock-lighting.sh').read_text()
+  m_block = re.search(r"<<'ROOT_INSTALL'\n(.*?)\nROOT_INSTALL\n", installer, re.S)
+  self.assertIsNotNone(m_block)
+  shas = {k: re.search(rf'{k}="([0-9a-f]{{64}})"', installer).group(1)
+          for k in ('expected_writer_sha256', 'expected_hook_sha256', 'expected_install_sha256', 'expected_conf_sha256')}
+
+  with tempfile.TemporaryDirectory() as tmp:
+   root = Path(tmp)
+   efi_boot = root/'efi-boot'
+   store = root/'var/lib/omarchy/boot'
+   for sub in ('run', 'boot/EFI/Linux', 'efi-boot/EFI/Linux', 'efi-boot/loader/entries',
+               'var/lib/omarchy/boot/images/linux-omarchy-prev11111111',
+               'var/lib/omarchy/boot/current', 'var/lib/omarchy/boot/published', 'var/lib/omarchy/boot/tmp',
+               'usr/local/libexec', 'etc/initcpio/hooks', 'etc/initcpio/install', 'etc/mkinitcpio.conf.d', 'etc/systemd/system'):
+    (root/sub).mkdir(parents=True, exist_ok=True)
+   (root/'etc/rog-helper').mkdir(parents=True)
+   prior_cfg = root/'etc/rog-helper/unlock-lighting'
+   prior_cfg.write_text('off logo\n')
+   prev_img_dir = store/'images/linux-omarchy-prev11111111'
+   (prev_img_dir/'vmlinuz').write_bytes(b'prior-vmlinuz')
+   (prev_img_dir/'initramfs.img').write_bytes(b'prior-store-initramfs')
+   (prev_img_dir/'manifest').write_text('PKGBASE=linux-omarchy\n')
+   cur_link = store/'current/linux-omarchy'
+   cur_link.symlink_to('../images/linux-omarchy-prev11111111')
+   prior_uki = efi_boot/'EFI/Linux/omarchy-deadbeef-linux-omarchy-prev11111111.efi'
+   prior_uki.write_bytes(b'prior-working-uki')
+
+   parts_bin = root/'boot-partitions'
+   parts_bin.write_text(f'#!/bin/bash\nprintf "%s\\t%s\\n" "{efi_boot}" "{efi_boot}"\n')
+   parts_bin.chmod(0o755)
+   fail_sync = root/'fail-sync'
+   fail_sync.write_text('#!/bin/bash\nexit 1\n')
+   fail_sync.chmod(0o755)
+   fail_bin = root/'fail-rebuild'
+   fail_bin.write_text(
+    '#!/bin/bash\n'
+    f'touch "{root}/rebuild-ran"\n'
+    f'mkdir -p "{store}/images/linux-omarchy-failed999999"\n'
+    f'printf "failed-initramfs" > "{store}/images/linux-omarchy-failed999999/initramfs.img"\n'
+    f'ln -sfn "../images/linux-omarchy-failed999999" "{cur_link}"\n'
+    f'rm -rf "{prev_img_dir}"\n'
+    f'chmod 0555 "{store}/images"\n'
+    'exit 1\n'
+   )
+   fail_bin.chmod(0o755)
+
+   raw_block = m_block.group(1)
+   preserved = {}
+   sandbox_script = raw_block
+   for tag in ('WRITER', 'HOOK', 'INSTALL', 'CONF'):
+    m_doc = re.search(rf"(cat > \"\$root_tmp/[^\"]+\" <<'{tag}'\n.*?\n{tag}\n)", sandbox_script, re.S)
+    self.assertIsNotNone(m_doc, f'missing {tag}')
+    tok = f'__ROG_HELPER_PRESERVED_{tag}__'
+    preserved[tok] = m_doc.group(1)
+    sandbox_script = sandbox_script.replace(m_doc.group(1), tok, 1)
+   for orig, repl in [
+    ('boot_store=/var/lib/omarchy/boot', f'boot_store={store}'),
+    ('/run/rog-helper-unlock.XXXXXX', f'{root}/run/rog-helper-unlock.XXXXXX'),
+    ('boot_roots=(/boot)', f'boot_roots=({root}/boot)'),
+    ('/usr/local/libexec', f'{root}/usr/local/libexec'),
+    ('/etc/initcpio', f'{root}/etc/initcpio'),
+    ('/etc/mkinitcpio.conf.d', f'{root}/etc/mkinitcpio.conf.d'),
+    ('/etc/rog-helper', f'{root}/etc/rog-helper'),
+    ('/etc/systemd/system', f'{root}/etc/systemd/system'),
+    ('/usr/bin/omarchy-boot-partitions', str(parts_bin)),
+    ('/usr/bin/omarchy-boot-sync', str(fail_sync)),
+    ('/usr/bin/omarchy-boot-rebuild', str(fail_bin)),
+   ]:
+    sandbox_script = sandbox_script.replace(orig, repl)
+   for tok, body in preserved.items():
+    sandbox_script = sandbox_script.replace(tok, body, 1)
+
+   try:
+    res = subprocess.run(
+     ['bash', '-euo', 'pipefail', '-s', '--',
+      shas['expected_writer_sha256'], shas['expected_hook_sha256'],
+      shas['expected_install_sha256'], shas['expected_conf_sha256']],
+     input=sandbox_script, capture_output=True, text=True,
+    )
+    self.assertNotEqual(res.returncode, 0)
+    self.assertTrue((root/'rebuild-ran').is_file(), res.stderr)
+    self.assertIn('rollback verification incomplete; retaining recovery data', res.stderr)
+    self.assertEqual(prior_cfg.read_text(), 'off logo\n')
+    self.assertEqual(os.readlink(cur_link), '../images/linux-omarchy-failed999999')
+    self.assertTrue(cur_link.is_dir())
+    self.assertTrue((store/'images/linux-omarchy-failed999999/initramfs.img').is_file())
+    bak_dirs = list((store/'tmp').glob('rog-helper-bak.*'))
+    self.assertEqual(len(bak_dirs), 1)
+    self.assertEqual((bak_dirs[0]/'prev-image/initramfs.img').read_bytes(), b'prior-store-initramfs')
+    self.assertTrue((bak_dirs[0]/'boot-backup/store-prev-image.sha256').is_file())
+    run_dirs = list((root/'run').glob('rog-helper-unlock.*'))
+    self.assertEqual(len(run_dirs), 1)
+   finally:
+    (store/'images').chmod(0o755)
 
  def test_install_unlock_lighting_derives_sudo_user_and_encodes_dropin(self):
   import pwd, re, subprocess
