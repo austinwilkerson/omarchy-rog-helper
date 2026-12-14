@@ -429,23 +429,81 @@ class Validation(unittest.TestCase):
   with tempfile.TemporaryDirectory() as tmp:
    root = Path(tmp)
    etc_dir = root/'etc-rog-helper'
+   run_dir = root/'run'
+   boot_dir = root/'boot'
+   efi_boot = root/'efi-boot'
+   store = root/'var/lib/omarchy/boot'
+   for sub in (run_dir, boot_dir/'EFI/Linux', efi_boot/'EFI/Linux', efi_boot/'loader/entries',
+               store/'images/linux-omarchy-prev11111111', store/'current', store/'published', store/'tmp'):
+    sub.mkdir(parents=True, exist_ok=True)
+   prev_img_dir = store/'images/linux-omarchy-prev11111111'
+   (prev_img_dir/'vmlinuz').write_bytes(b'prior-vmlinuz')
+   (prev_img_dir/'initramfs.img').write_bytes(b'prior-store-initramfs')
+   (prev_img_dir/'manifest').write_text('PKGBASE=linux-omarchy\n')
+   cur_link = store/'current/linux-omarchy'
+   cur_link.symlink_to('../images/linux-omarchy-prev11111111')
+   prev_key = store/'published/omarchy-deadbeef-linux-omarchy-prev11111111.efi.key'
+   prev_key.write_text('prior-key\n')
+   prev_uki = efi_boot/'EFI/Linux/omarchy-deadbeef-linux-omarchy-prev11111111.efi'
+   prev_uki.write_bytes(b'prior-efi-uki')
+   prev_conf = efi_boot/'loader/entries/omarchy-deadbeef-linux-omarchy-prev11111111.conf'
+   prev_conf.write_text('title Omarchy\n')
+
+   parts_bin = root/'boot-partitions'
+   parts_bin.write_text(f'#!/bin/bash\nprintf "%s\\t%s\\n" "{efi_boot}" "{efi_boot}"\n')
+   parts_bin.chmod(0o755)
+   fail_sync = root/'fail-sync'
+   fail_sync.write_text('#!/bin/bash\nexit 1\n')
+   fail_sync.chmod(0o755)
+   # Simulate import updating /var/lib/omarchy/boot/current + partial ESP write before sync fails.
    fail_bin = root/'fail-rebuild'
-   fail_bin.write_text('#!/bin/bash\nexit 1\n')
+   fail_bin.write_text(
+    '#!/bin/bash\n'
+    f'mkdir -p "{store}/images/linux-omarchy-broken222222"\n'
+    f'printf "broken-initramfs" > "{store}/images/linux-omarchy-broken222222/initramfs.img"\n'
+    f'ln -sfn "../images/linux-omarchy-broken222222" "{cur_link}"\n'
+    f'printf "mutated" > "{prev_img_dir}/initramfs.img"\n'
+    f'printf "broken-key\\n" > "{store}/published/omarchy-deadbeef-linux-omarchy-broken222222.efi.key"\n'
+    f'printf "partial-uki" > "{efi_boot}/EFI/Linux/omarchy-deadbeef-linux-omarchy-broken222222.efi.new"\n'
+    f'printf "corrupted-uki" > "{prev_uki}"\n'
+    'exit 1\n'
+   )
    fail_bin.chmod(0o755)
    ok_bin = root/'ok-rebuild'
    ok_bin.write_text('#!/bin/bash\nexit 0\n')
    ok_bin.chmod(0o755)
 
+   def rewrite(script_text, rebuild_bin):
+    for orig, repl in [
+     ('dir=/etc/rog-helper', f'dir={etc_dir}'),
+     ('boot_store=/var/lib/omarchy/boot', f'boot_store={store}'),
+     ('/run/rog-helper-write.XXXXXX', f'{run_dir}/rog-helper-write.XXXXXX'),
+     ('boot_roots=(/boot)', f'boot_roots=({boot_dir})'),
+     ('/usr/bin/omarchy-boot-partitions', str(parts_bin)),
+     ('/usr/bin/omarchy-boot-sync', str(fail_sync)),
+     ('/usr/bin/omarchy-boot-rebuild', str(rebuild_bin)),
+    ]:
+     script_text = script_text.replace(orig, repl)
+    return script_text
+
    failing = root/'writer-fail'
-   failing.write_text(raw.replace('dir=/etc/rog-helper', f'dir={etc_dir}').replace('/usr/bin/omarchy-boot-rebuild', str(fail_bin)))
+   failing.write_text(rewrite(raw, fail_bin))
    failing.chmod(0o755)
 
-   # 1) Absent prior config: failure removes both file and newly created directory.
+   # 1) Absent prior config: failure removes config dir and restores boot store + ESP artifacts even when sync fails.
    res = subprocess.run([str(failing), 'medium', 'ff7700'], capture_output=True, text=True)
    self.assertNotEqual(res.returncode, 0)
    self.assertFalse(etc_dir.exists())
+   self.assertEqual(os.readlink(cur_link), '../images/linux-omarchy-prev11111111')
+   self.assertEqual((prev_img_dir/'initramfs.img').read_bytes(), b'prior-store-initramfs')
+   self.assertFalse((store/'images/linux-omarchy-broken222222').exists())
+   self.assertFalse((store/'published/omarchy-deadbeef-linux-omarchy-broken222222.efi.key').exists())
+   self.assertEqual(prev_key.read_text(), 'prior-key\n')
+   self.assertEqual(prev_uki.read_bytes(), b'prior-efi-uki')
+   self.assertFalse((efi_boot/'EFI/Linux/omarchy-deadbeef-linux-omarchy-broken222222.efi.new').exists())
+   self.assertEqual(list((store/'tmp').iterdir()), [])
 
-   # 2) Existing prior config: failure restores exact previous contents.
+   # 2) Existing prior config: failure restores exact previous contents and boot store.
    etc_dir.mkdir(mode=0o755)
    cfg = etc_dir/'unlock-lighting'
    cfg.write_text('high logo\n')
@@ -453,15 +511,17 @@ class Validation(unittest.TestCase):
    self.assertNotEqual(res.returncode, 0)
    self.assertEqual(cfg.read_text(), 'high logo\n')
    self.assertEqual([p.name for p in etc_dir.iterdir()], ['unlock-lighting'])
+   self.assertEqual(os.readlink(cur_link), '../images/linux-omarchy-prev11111111')
 
    # 3) Success writes new config and leaves no temp/backup files.
    passing = root/'writer-ok'
-   passing.write_text(raw.replace('dir=/etc/rog-helper', f'dir={etc_dir}').replace('/usr/bin/omarchy-boot-rebuild', str(ok_bin)))
+   passing.write_text(rewrite(raw, ok_bin))
    passing.chmod(0o755)
    res = subprocess.run([str(passing), 'low', '112233'], capture_output=True, text=True)
    self.assertEqual(res.returncode, 0, res.stderr)
    self.assertEqual(cfg.read_text(), 'low 112233\n')
    self.assertEqual([p.name for p in etc_dir.iterdir()], ['unlock-lighting'])
+   self.assertEqual(list((store/'tmp').iterdir()), [])
 
  def test_install_unlock_lighting_rolls_back_on_rebuild_failure(self):
   import re, subprocess
@@ -477,35 +537,68 @@ class Validation(unittest.TestCase):
 
   with tempfile.TemporaryDirectory() as tmp:
    root = Path(tmp)
-   for sub in ('run', 'boot/EFI/Linux', 'usr/local/libexec', 'etc/initcpio/hooks', 'etc/initcpio/install', 'etc/mkinitcpio.conf.d', 'etc/systemd/system'):
+   efi_boot = root/'efi-boot'
+   store = root/'var/lib/omarchy/boot'
+   for sub in ('run', 'boot/EFI/Linux', 'efi-boot/EFI/Linux', 'efi-boot/loader/entries',
+               'var/lib/omarchy/boot/images/linux-omarchy-prev11111111',
+               'var/lib/omarchy/boot/current', 'var/lib/omarchy/boot/published', 'var/lib/omarchy/boot/tmp',
+               'usr/local/libexec', 'etc/initcpio/hooks', 'etc/initcpio/install', 'etc/mkinitcpio.conf.d', 'etc/systemd/system'):
     (root/sub).mkdir(parents=True, exist_ok=True)
-   # Pre-existing config and boot images to verify full restore on rollback.
+   # Pre-existing config, boot-store image, and /boot + XBOOTLDR artifacts.
    (root/'etc/rog-helper').mkdir(parents=True)
    prior_cfg = root/'etc/rog-helper/unlock-lighting'
    prior_cfg.write_text('off logo\n')
    prior_img = root/'boot/initramfs-linux-omarchy.img'
    prior_img.write_bytes(b'prior-working-initramfs')
-   prior_uki = root/'boot/EFI/Linux/omarchy_linux-omarchy.efi'
+   prior_uki = efi_boot/'EFI/Linux/omarchy-deadbeef-linux-omarchy-prev11111111.efi'
    prior_uki.write_bytes(b'prior-working-uki')
-   # Simulate omarchy-boot-rebuild mutating boot artifacts before failing.
+   prior_conf = efi_boot/'loader/entries/omarchy-deadbeef-linux-omarchy-prev11111111.conf'
+   prior_conf.write_text('title Omarchy Prior\n')
+   prev_img_dir = store/'images/linux-omarchy-prev11111111'
+   (prev_img_dir/'vmlinuz').write_bytes(b'prior-vmlinuz')
+   (prev_img_dir/'initramfs.img').write_bytes(b'prior-store-initramfs')
+   (prev_img_dir/'manifest').write_text('PKGBASE=linux-omarchy\n')
+   cur_link = store/'current/linux-omarchy'
+   cur_link.symlink_to('../images/linux-omarchy-prev11111111')
+   prev_key = store/'published/omarchy-deadbeef-linux-omarchy-prev11111111.efi.key'
+   prev_key.write_text('prior-key\n')
+
+   parts_bin = root/'boot-partitions'
+   parts_bin.write_text(f'#!/bin/bash\nprintf "%s\\t%s\\n" "{efi_boot}" "{efi_boot}"\n')
+   parts_bin.chmod(0o755)
+   fail_sync = root/'fail-sync'
+   fail_sync.write_text('#!/bin/bash\nexit 1\n')
+   fail_sync.chmod(0o755)
+   # Simulate omarchy-boot-rebuild importing a new image into /var/lib/omarchy/boot,
+   # pruning the prior image dir, mutating /boot & ESP UKIs, and then failing sync.
    fail_bin = root/'fail-rebuild'
    fail_bin.write_text(
     '#!/bin/bash\n'
+    f'mkdir -p "{store}/images/linux-omarchy-failed999999"\n'
+    f'printf "failed-initramfs" > "{store}/images/linux-omarchy-failed999999/initramfs.img"\n'
+    f'ln -sfn "../images/linux-omarchy-failed999999" "{cur_link}"\n'
+    f'rm -rf "{prev_img_dir}"\n'
+    f'printf "new-key\\n" > "{store}/published/omarchy-deadbeef-linux-omarchy-failed999999.efi.key"\n'
     f'printf "mutated-initramfs" > "{prior_img}"\n'
     f'printf "unexpected-new-img" > "{root}/boot/initramfs-linux-omarchy-extra.img"\n'
+    f'printf "corrupted-uki" > "{prior_uki}"\n'
+    f'printf "partial-uki" > "{efi_boot}/EFI/Linux/omarchy-deadbeef-linux-omarchy-failed999999.efi"\n'
     'exit 1\n'
    )
    fail_bin.chmod(0o755)
 
    sandbox_script = m_block.group(1)
    for orig, repl in [
+    ('boot_store=/var/lib/omarchy/boot', f'boot_store={store}'),
     ('/run/rog-helper-unlock.XXXXXX', f'{root}/run/rog-helper-unlock.XXXXXX'),
-    ('/boot/', f'{root}/boot/'),
+    ('boot_roots=(/boot)', f'boot_roots=({root}/boot)'),
     ('/usr/local/libexec', f'{root}/usr/local/libexec'),
     ('/etc/initcpio', f'{root}/etc/initcpio'),
     ('/etc/mkinitcpio.conf.d', f'{root}/etc/mkinitcpio.conf.d'),
     ('/etc/rog-helper', f'{root}/etc/rog-helper'),
     ('/etc/systemd/system', f'{root}/etc/systemd/system'),
+    ('/usr/bin/omarchy-boot-partitions', str(parts_bin)),
+    ('/usr/bin/omarchy-boot-sync', str(fail_sync)),
     ('/usr/bin/omarchy-boot-rebuild', str(fail_bin)),
    ]:
     sandbox_script = sandbox_script.replace(orig, repl)
@@ -522,11 +615,20 @@ class Validation(unittest.TestCase):
    self.assertFalse((root/'etc/initcpio/hooks/rog-z13-keyboard').exists())
    self.assertFalse((root/'etc/initcpio/install/rog-z13-keyboard').exists())
    self.assertFalse((root/'etc/mkinitcpio.conf.d/zz-rog-z13-keyboard.conf').exists())
-   # Pre-existing config and boot artifacts are restored untouched.
+   # Pre-existing config, /var/lib/omarchy/boot store, /boot, and XBOOTLDR artifacts are restored even when sync fails.
    self.assertEqual(prior_cfg.read_text(), 'off logo\n')
+   self.assertEqual(os.readlink(cur_link), '../images/linux-omarchy-prev11111111')
+   self.assertEqual((prev_img_dir/'initramfs.img').read_bytes(), b'prior-store-initramfs')
+   self.assertEqual((prev_img_dir/'vmlinuz').read_bytes(), b'prior-vmlinuz')
+   self.assertFalse((store/'images/linux-omarchy-failed999999').exists())
+   self.assertFalse((store/'published/omarchy-deadbeef-linux-omarchy-failed999999.efi.key').exists())
+   self.assertEqual(prev_key.read_text(), 'prior-key\n')
    self.assertEqual(prior_img.read_bytes(), b'prior-working-initramfs')
    self.assertEqual(prior_uki.read_bytes(), b'prior-working-uki')
+   self.assertEqual(prior_conf.read_text(), 'title Omarchy Prior\n')
    self.assertFalse((root/'boot/initramfs-linux-omarchy-extra.img').exists())
+   self.assertFalse((efi_boot/'EFI/Linux/omarchy-deadbeef-linux-omarchy-failed999999.efi').exists())
+   self.assertEqual(list((store/'tmp').iterdir()), [])
 
  def test_install_unlock_lighting_derives_sudo_user_and_encodes_dropin(self):
   import pwd, re, subprocess

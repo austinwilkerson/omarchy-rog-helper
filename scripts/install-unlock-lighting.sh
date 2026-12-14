@@ -4,7 +4,7 @@ plugin_dir="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 config_dir="${XDG_CONFIG_HOME:-$HOME/.config}"
 installed_dir="$config_dir/omarchy/plugins/rog-helper"
 
-expected_writer_sha256="47bf777bf5e0146051c3c459eb4d1af3d1f74d1b2450f67a89a98681f5109641"
+expected_writer_sha256="cd7da577e9d580b135688f15cf841cfbe9144da3f8698aea3b5da27bedffd48b"
 expected_hook_sha256="7e83792a449f238d723df986d90a494ca09351b98d87d0326f231a5d670c9f66"
 expected_install_sha256="2d19954cbc760aeb0a94c58949a8847570c0357362e631ce1b67c3981dfb23b9"
 expected_conf_sha256="dac489bd55960e1e13d37915304385a0bef4b337499b168a367db49a4e78c474"
@@ -28,7 +28,7 @@ done
 
 # Stage and verify all pinned helper and initcpio files in root-owned staging,
 # derive target identity from the authenticated sudo user, and roll back both
-# system config and boot artifacts if omarchy-boot-rebuild fails.
+# system config and boot store/ESP artifacts if omarchy-boot-rebuild fails.
 sudo bash -euo pipefail -s -- \
   "$expected_writer_sha256" \
   "$expected_hook_sha256" \
@@ -39,6 +39,7 @@ expected_hook_sha256="$2"
 expected_install_sha256="$3"
 expected_conf_sha256="$4"
 
+boot_store=/var/lib/omarchy/boot
 root_tmp="$(mktemp -d /run/rog-helper-unlock.XXXXXX)"
 chmod 700 "$root_tmp"
 backup_dir="$root_tmp/backup"
@@ -50,6 +51,9 @@ systemd_touched=0
 created_rog_dir=0
 created_dropin_dir=0
 boot_rebuild_started=0
+store_present=0
+store_bak_dir=""
+boot_roots=()
 tracked_files=(
   /usr/local/libexec/rog-helper-write-unlock-lighting
   /etc/initcpio/hooks/rog-z13-keyboard
@@ -63,33 +67,152 @@ backup_key() {
   printf '%s' "$1" | tr '/' '_'
 }
 
+resolve_boot_roots() {
+  local esp="" boot_part="" candidate existing seen
+  boot_roots=(/boot)
+  if [[ -x /usr/bin/omarchy-boot-partitions ]]; then
+    if IFS=$'\t' read -r esp boot_part < <(/usr/bin/omarchy-boot-partitions 2>/dev/null || true); then
+      for candidate in "$boot_part" "$esp"; do
+        [[ -n "$candidate" && -d "$candidate" ]] || continue
+        seen=0
+        for existing in "${boot_roots[@]}"; do
+          [[ "$existing" == "$candidate" ]] && seen=1 && break
+        done
+        [[ $seen -eq 1 ]] || boot_roots+=("$candidate")
+      done
+    fi
+  fi
+}
+
 snapshot_boot_artifacts() {
-  local nullglob_was_set=0 path key
+  local nullglob_was_set=0 bdir path key prev_target prev_name prev_img_dir
   shopt -q nullglob && nullglob_was_set=1
   shopt -s nullglob
-  : > "$boot_backup_dir/manifest.txt"
-  for path in /boot/initramfs-linux-omarchy*.img /boot/EFI/Linux/*linux-omarchy*.efi; do
-    [[ -f "$path" && ! -L "$path" ]] || continue
-    key="$(backup_key "$path")"
-    cp -p -- "$path" "$boot_backup_dir/$key.data"
-    printf '%s\n' "$path" >> "$boot_backup_dir/manifest.txt"
+  resolve_boot_roots
+
+  if [[ -d "$boot_store" ]]; then
+    store_present=1
+    : > "$boot_backup_dir/store-images.manifest"
+    for path in "$boot_store"/images/linux-omarchy-*; do
+      [[ -d "$path" && ! -L "$path" ]] || continue
+      printf '%s\n' "$(basename "$path")" >> "$boot_backup_dir/store-images.manifest"
+    done
+    if [[ -L "$boot_store/current/linux-omarchy" ]]; then
+      prev_target="$(readlink "$boot_store/current/linux-omarchy")"
+      printf '%s\n' "$prev_target" > "$boot_backup_dir/store-current.target"
+      prev_name="$(basename "$prev_target")"
+      prev_img_dir="$boot_store/images/$prev_name"
+      if [[ -d "$prev_img_dir" && ! -L "$prev_img_dir" ]]; then
+        printf '%s\n' "$prev_name" > "$boot_backup_dir/store-prev-image.name"
+        if [[ -d "$boot_store/tmp" ]]; then
+          store_bak_dir="$(mktemp -d "$boot_store/tmp/rog-helper-bak.XXXXXX")"
+          chmod 700 "$store_bak_dir"
+          cp -a --reflink=auto -- "$prev_img_dir" "$store_bak_dir/prev-image"
+        else
+          cp -a --reflink=auto -- "$prev_img_dir" "$boot_backup_dir/prev-image"
+        fi
+      fi
+    fi
+    : > "$boot_backup_dir/store-published.manifest"
+    for path in "$boot_store"/published/*linux-omarchy*; do
+      [[ -f "$path" && ! -L "$path" ]] || continue
+      key="$(backup_key "$path")"
+      cp -p -- "$path" "$boot_backup_dir/$key.data"
+      printf '%s\n' "$path" >> "$boot_backup_dir/store-published.manifest"
+    done
+  fi
+
+  : > "$boot_backup_dir/boot-files.manifest"
+  for bdir in "${boot_roots[@]}"; do
+    [[ -d "$bdir" ]] || continue
+    for path in \
+      "$bdir"/initramfs-linux-omarchy*.img \
+      "$bdir"/EFI/Linux/*linux-omarchy*.efi \
+      "$bdir"/loader/entries/*linux-omarchy*.conf; do
+      [[ -f "$path" && ! -L "$path" ]] || continue
+      key="$(backup_key "$path")"
+      cp -p -- "$path" "$boot_backup_dir/$key.data"
+      printf '%s\n' "$path" >> "$boot_backup_dir/boot-files.manifest"
+    done
   done
   [[ $nullglob_was_set -eq 1 ]] || shopt -u nullglob
 }
 
 restore_boot_artifacts() {
-  local nullglob_was_set=0 path key tmp_restore
+  local nullglob_was_set=0 bdir path key tmp_restore prev_target prev_name prev_backup img_name
   shopt -q nullglob && nullglob_was_set=1
   shopt -s nullglob
-  if [[ -f "$boot_backup_dir/manifest.txt" ]]; then
-    # Remove any newly created linux-omarchy boot artifacts not in the pre-run snapshot.
-    for path in /boot/initramfs-linux-omarchy*.img /boot/EFI/Linux/*linux-omarchy*.efi; do
-      [[ -e "$path" || -L "$path" ]] || continue
-      if ! grep -Fxq -- "$path" "$boot_backup_dir/manifest.txt"; then
-        rm -f -- "$path" 2>/dev/null || true
+
+  if [[ $store_present -eq 1 && -d "$boot_store" ]]; then
+    prev_target=""
+    prev_name=""
+    if [[ -f "$boot_backup_dir/store-current.target" ]]; then
+      prev_target="$(cat "$boot_backup_dir/store-current.target")"
+    fi
+    if [[ -f "$boot_backup_dir/store-prev-image.name" ]]; then
+      prev_name="$(cat "$boot_backup_dir/store-prev-image.name")"
+    fi
+    prev_backup=""
+    if [[ -n "$store_bak_dir" && -d "$store_bak_dir/prev-image" ]]; then
+      prev_backup="$store_bak_dir/prev-image"
+    elif [[ -d "$boot_backup_dir/prev-image" ]]; then
+      prev_backup="$boot_backup_dir/prev-image"
+    fi
+    if [[ -n "$prev_name" && -n "$prev_backup" ]]; then
+      mkdir -p "$boot_store/images" 2>/dev/null || true
+      rm -rf -- "$boot_store/images/$prev_name.rog-helper-restore" 2>/dev/null || true
+      if cp -a --reflink=auto -- "$prev_backup" "$boot_store/images/$prev_name.rog-helper-restore" 2>/dev/null; then
+        rm -rf -- "$boot_store/images/$prev_name" 2>/dev/null || true
+        mv -T -- "$boot_store/images/$prev_name.rog-helper-restore" "$boot_store/images/$prev_name" 2>/dev/null || true
       fi
+    fi
+    if [[ -n "$prev_target" ]]; then
+      mkdir -p "$boot_store/current" 2>/dev/null || true
+      ln -sfn "$prev_target" "$boot_store/current/.linux-omarchy.rog-helper-rollback" 2>/dev/null || true
+      mv -T "$boot_store/current/.linux-omarchy.rog-helper-rollback" "$boot_store/current/linux-omarchy" 2>/dev/null || true
+    else
+      rm -f -- "$boot_store/current/linux-omarchy" 2>/dev/null || true
+    fi
+    if [[ -f "$boot_backup_dir/store-images.manifest" ]]; then
+      for path in "$boot_store"/images/linux-omarchy-*; do
+        [[ -d "$path" && ! -L "$path" ]] || continue
+        img_name="$(basename "$path")"
+        [[ -n "$prev_name" && "$img_name" == "$prev_name" ]] && continue
+        if ! grep -Fxq -- "$img_name" "$boot_backup_dir/store-images.manifest"; then
+          rm -rf -- "$path" 2>/dev/null || true
+        fi
+      done
+    fi
+    if [[ -f "$boot_backup_dir/store-published.manifest" ]]; then
+      for path in "$boot_store"/published/*linux-omarchy*; do
+        [[ -e "$path" || -L "$path" ]] || continue
+        if ! grep -Fxq -- "$path" "$boot_backup_dir/store-published.manifest"; then
+          rm -f -- "$path" 2>/dev/null || true
+        fi
+      done
+      while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        key="$(backup_key "$path")"
+        [[ -f "$boot_backup_dir/$key.data" ]] && cp -p -- "$boot_backup_dir/$key.data" "$path" 2>/dev/null || true
+      done < "$boot_backup_dir/store-published.manifest"
+    fi
+  fi
+
+  if [[ -f "$boot_backup_dir/boot-files.manifest" ]]; then
+    for bdir in "${boot_roots[@]}"; do
+      [[ -d "$bdir" ]] || continue
+      for path in \
+        "$bdir"/initramfs-linux-omarchy*.img \
+        "$bdir"/EFI/Linux/*linux-omarchy*.efi \
+        "$bdir"/EFI/Linux/*linux-omarchy*.efi.new \
+        "$bdir"/loader/entries/*linux-omarchy*.conf \
+        "$bdir"/loader/entries/*linux-omarchy*.conf.new; do
+        [[ -e "$path" || -L "$path" ]] || continue
+        if ! grep -Fxq -- "$path" "$boot_backup_dir/boot-files.manifest"; then
+          rm -f -- "$path" 2>/dev/null || true
+        fi
+      done
     done
-    # Restore every previously present boot artifact.
     while IFS= read -r path; do
       [[ -n "$path" ]] || continue
       key="$(backup_key "$path")"
@@ -101,9 +224,9 @@ restore_boot_artifacts() {
           cp -p -- "$boot_backup_dir/$key.data" "$path" 2>/dev/null || true
         fi
       fi
-    done < "$boot_backup_dir/manifest.txt"
-    sync 2>/dev/null || true
+    done < "$boot_backup_dir/boot-files.manifest"
   fi
+  sync 2>/dev/null || true
   [[ $nullglob_was_set -eq 1 ]] || shopt -u nullglob
 }
 
@@ -128,7 +251,11 @@ rollback() {
   fi
   if [[ $boot_rebuild_started -eq 1 ]]; then
     restore_boot_artifacts
-    if ! /usr/bin/omarchy-boot-rebuild linux-omarchy >/dev/null 2>&1; then
+    if [[ $store_present -eq 1 && -x /usr/bin/omarchy-boot-sync ]]; then
+      if ! /usr/bin/omarchy-boot-sync sync >/dev/null 2>&1; then
+        restore_boot_artifacts
+      fi
+    elif ! /usr/bin/omarchy-boot-rebuild linux-omarchy >/dev/null 2>&1; then
       restore_boot_artifacts
     fi
   fi
@@ -138,6 +265,7 @@ cleanup() {
   if [[ $committed -ne 1 ]]; then
     rollback
   fi
+  [[ -z "$store_bak_dir" ]] || rm -rf -- "$store_bak_dir"
   rm -rf -- "$root_tmp"
 }
 trap cleanup EXIT
@@ -218,16 +346,194 @@ set -euo pipefail
 [[ $# == 2 && $1 =~ ^(off|low|medium|high)$ && $2 =~ ^(logo|[0-9a-fA-F]{6})$ ]] || exit 2
 dir=/etc/rog-helper
 target="$dir/unlock-lighting"
+boot_store=/var/lib/omarchy/boot
 created_dir=0
 had_prev=0
 backup=""
 tmp=""
+work_dir="$(mktemp -d /run/rog-helper-write.XXXXXX)"
+chmod 700 "$work_dir"
+boot_backup_dir="$work_dir/boot-backup"
+mkdir -p "$boot_backup_dir"
+store_bak_dir=""
+store_present=0
+boot_roots=()
+
+backup_key() {
+  printf '%s' "$1" | tr '/' '_'
+}
+
+resolve_boot_roots() {
+  local esp="" boot_part="" candidate existing seen
+  boot_roots=(/boot)
+  if [[ -x /usr/bin/omarchy-boot-partitions ]]; then
+    if IFS=$'\t' read -r esp boot_part < <(/usr/bin/omarchy-boot-partitions 2>/dev/null || true); then
+      for candidate in "$boot_part" "$esp"; do
+        [[ -n "$candidate" && -d "$candidate" ]] || continue
+        seen=0
+        for existing in "${boot_roots[@]}"; do
+          [[ "$existing" == "$candidate" ]] && seen=1 && break
+        done
+        [[ $seen -eq 1 ]] || boot_roots+=("$candidate")
+      done
+    fi
+  fi
+}
+
+snapshot_boot_artifacts() {
+  local nullglob_was_set=0 bdir path key prev_target prev_name prev_img_dir
+  shopt -q nullglob && nullglob_was_set=1
+  shopt -s nullglob
+  resolve_boot_roots
+
+  if [[ -d "$boot_store" ]]; then
+    store_present=1
+    : > "$boot_backup_dir/store-images.manifest"
+    for path in "$boot_store"/images/linux-omarchy-*; do
+      [[ -d "$path" && ! -L "$path" ]] || continue
+      printf '%s\n' "$(basename "$path")" >> "$boot_backup_dir/store-images.manifest"
+    done
+    if [[ -L "$boot_store/current/linux-omarchy" ]]; then
+      prev_target="$(readlink "$boot_store/current/linux-omarchy")"
+      printf '%s\n' "$prev_target" > "$boot_backup_dir/store-current.target"
+      prev_name="$(basename "$prev_target")"
+      prev_img_dir="$boot_store/images/$prev_name"
+      if [[ -d "$prev_img_dir" && ! -L "$prev_img_dir" ]]; then
+        printf '%s\n' "$prev_name" > "$boot_backup_dir/store-prev-image.name"
+        if [[ -d "$boot_store/tmp" ]]; then
+          store_bak_dir="$(mktemp -d "$boot_store/tmp/rog-helper-bak.XXXXXX")"
+          chmod 700 "$store_bak_dir"
+          cp -a --reflink=auto -- "$prev_img_dir" "$store_bak_dir/prev-image"
+        else
+          cp -a --reflink=auto -- "$prev_img_dir" "$boot_backup_dir/prev-image"
+        fi
+      fi
+    fi
+    : > "$boot_backup_dir/store-published.manifest"
+    for path in "$boot_store"/published/*linux-omarchy*; do
+      [[ -f "$path" && ! -L "$path" ]] || continue
+      key="$(backup_key "$path")"
+      cp -p -- "$path" "$boot_backup_dir/$key.data"
+      printf '%s\n' "$path" >> "$boot_backup_dir/store-published.manifest"
+    done
+  fi
+
+  : > "$boot_backup_dir/boot-files.manifest"
+  for bdir in "${boot_roots[@]}"; do
+    [[ -d "$bdir" ]] || continue
+    for path in \
+      "$bdir"/initramfs-linux-omarchy*.img \
+      "$bdir"/EFI/Linux/*linux-omarchy*.efi \
+      "$bdir"/loader/entries/*linux-omarchy*.conf; do
+      [[ -f "$path" && ! -L "$path" ]] || continue
+      key="$(backup_key "$path")"
+      cp -p -- "$path" "$boot_backup_dir/$key.data"
+      printf '%s\n' "$path" >> "$boot_backup_dir/boot-files.manifest"
+    done
+  done
+  [[ $nullglob_was_set -eq 1 ]] || shopt -u nullglob
+}
+
+restore_boot_artifacts() {
+  local nullglob_was_set=0 bdir path key tmp_restore prev_target prev_name prev_backup img_name
+  shopt -q nullglob && nullglob_was_set=1
+  shopt -s nullglob
+
+  if [[ $store_present -eq 1 && -d "$boot_store" ]]; then
+    prev_target=""
+    prev_name=""
+    if [[ -f "$boot_backup_dir/store-current.target" ]]; then
+      prev_target="$(cat "$boot_backup_dir/store-current.target")"
+    fi
+    if [[ -f "$boot_backup_dir/store-prev-image.name" ]]; then
+      prev_name="$(cat "$boot_backup_dir/store-prev-image.name")"
+    fi
+    prev_backup=""
+    if [[ -n "$store_bak_dir" && -d "$store_bak_dir/prev-image" ]]; then
+      prev_backup="$store_bak_dir/prev-image"
+    elif [[ -d "$boot_backup_dir/prev-image" ]]; then
+      prev_backup="$boot_backup_dir/prev-image"
+    fi
+    if [[ -n "$prev_name" && -n "$prev_backup" ]]; then
+      mkdir -p "$boot_store/images" 2>/dev/null || true
+      rm -rf -- "$boot_store/images/$prev_name.rog-helper-restore" 2>/dev/null || true
+      if cp -a --reflink=auto -- "$prev_backup" "$boot_store/images/$prev_name.rog-helper-restore" 2>/dev/null; then
+        rm -rf -- "$boot_store/images/$prev_name" 2>/dev/null || true
+        mv -T -- "$boot_store/images/$prev_name.rog-helper-restore" "$boot_store/images/$prev_name" 2>/dev/null || true
+      fi
+    fi
+    if [[ -n "$prev_target" ]]; then
+      mkdir -p "$boot_store/current" 2>/dev/null || true
+      ln -sfn "$prev_target" "$boot_store/current/.linux-omarchy.rog-helper-rollback" 2>/dev/null || true
+      mv -T "$boot_store/current/.linux-omarchy.rog-helper-rollback" "$boot_store/current/linux-omarchy" 2>/dev/null || true
+    else
+      rm -f -- "$boot_store/current/linux-omarchy" 2>/dev/null || true
+    fi
+    if [[ -f "$boot_backup_dir/store-images.manifest" ]]; then
+      for path in "$boot_store"/images/linux-omarchy-*; do
+        [[ -d "$path" && ! -L "$path" ]] || continue
+        img_name="$(basename "$path")"
+        [[ -n "$prev_name" && "$img_name" == "$prev_name" ]] && continue
+        if ! grep -Fxq -- "$img_name" "$boot_backup_dir/store-images.manifest"; then
+          rm -rf -- "$path" 2>/dev/null || true
+        fi
+      done
+    fi
+    if [[ -f "$boot_backup_dir/store-published.manifest" ]]; then
+      for path in "$boot_store"/published/*linux-omarchy*; do
+        [[ -e "$path" || -L "$path" ]] || continue
+        if ! grep -Fxq -- "$path" "$boot_backup_dir/store-published.manifest"; then
+          rm -f -- "$path" 2>/dev/null || true
+        fi
+      done
+      while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        key="$(backup_key "$path")"
+        [[ -f "$boot_backup_dir/$key.data" ]] && cp -p -- "$boot_backup_dir/$key.data" "$path" 2>/dev/null || true
+      done < "$boot_backup_dir/store-published.manifest"
+    fi
+  fi
+
+  if [[ -f "$boot_backup_dir/boot-files.manifest" ]]; then
+    for bdir in "${boot_roots[@]}"; do
+      [[ -d "$bdir" ]] || continue
+      for path in \
+        "$bdir"/initramfs-linux-omarchy*.img \
+        "$bdir"/EFI/Linux/*linux-omarchy*.efi \
+        "$bdir"/EFI/Linux/*linux-omarchy*.efi.new \
+        "$bdir"/loader/entries/*linux-omarchy*.conf \
+        "$bdir"/loader/entries/*linux-omarchy*.conf.new; do
+        [[ -e "$path" || -L "$path" ]] || continue
+        if ! grep -Fxq -- "$path" "$boot_backup_dir/boot-files.manifest"; then
+          rm -f -- "$path" 2>/dev/null || true
+        fi
+      done
+    done
+    while IFS= read -r path; do
+      [[ -n "$path" ]] || continue
+      key="$(backup_key "$path")"
+      if [[ -f "$boot_backup_dir/$key.data" ]]; then
+        tmp_restore="${path}.rog-helper-restore.$$"
+        if cp -p -- "$boot_backup_dir/$key.data" "$tmp_restore" 2>/dev/null; then
+          mv -f -- "$tmp_restore" "$path" 2>/dev/null || rm -f -- "$tmp_restore" 2>/dev/null || true
+        else
+          cp -p -- "$boot_backup_dir/$key.data" "$path" 2>/dev/null || true
+        fi
+      fi
+    done < "$boot_backup_dir/boot-files.manifest"
+  fi
+  sync 2>/dev/null || true
+  [[ $nullglob_was_set -eq 1 ]] || shopt -u nullglob
+}
+
 if [[ ! -d "$dir" ]]; then
   install -d -m 755 "$dir"
   created_dir=1
 fi
 cleanup() {
   rm -f -- "$tmp" "$backup"
+  [[ -z "$store_bak_dir" ]] || rm -rf -- "$store_bak_dir"
+  rm -rf -- "$work_dir"
 }
 rollback() {
   if [[ $had_prev -eq 1 && -n "$backup" && -f "$backup" ]]; then
@@ -239,6 +545,14 @@ rollback() {
       rmdir -- "$dir" 2>/dev/null || true
     fi
   fi
+  restore_boot_artifacts
+  if [[ $store_present -eq 1 && -x /usr/bin/omarchy-boot-sync ]]; then
+    if ! /usr/bin/omarchy-boot-sync sync >/dev/null 2>&1; then
+      restore_boot_artifacts
+    fi
+  elif ! /usr/bin/omarchy-boot-rebuild linux-omarchy >/dev/null 2>&1; then
+    restore_boot_artifacts
+  fi
 }
 trap cleanup EXIT
 if [[ -f "$target" ]]; then
@@ -246,6 +560,7 @@ if [[ -f "$target" ]]; then
   cp -p -- "$target" "$backup"
   had_prev=1
 fi
+snapshot_boot_artifacts
 tmp=$(mktemp "$dir/.rog-keyboard.XXXXXX")
 printf '%s %s\n' "$1" "$2" > "$tmp"
 chmod 0644 "$tmp"
