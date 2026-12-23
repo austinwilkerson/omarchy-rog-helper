@@ -370,7 +370,7 @@ def charge_limit_available():
 LOGIN_SETTINGS = STATE_DIR / 'login-lighting.json'
 LOGIN_RESTORE = STATE_DIR / 'login-lighting-restore.json'
 UNLOCK_LIGHTING_WRITER = Path('/usr/local/libexec/rog-helper-write-unlock-lighting')
-UNLOCK_LIGHTING_WRITER_SHA256 = 'f4a5ee54ea5d6117f29103d83b03d0cc7574f9427732f6b4f193d13fc5785619'
+UNLOCK_LIGHTING_WRITER_SHA256 = 'd5a5d453b89e352ad8d77818ef205897a36e939261a57e7803171c142e9ea662'
 
 
 def verify_unlock_lighting_writer(path=None, require_root=True):
@@ -387,11 +387,11 @@ def verify_unlock_lighting_writer(path=None, require_root=True):
             return False
         if st.st_mode & 0o022:
             return False
-        if st.st_size > 16384:
+        if st.st_size > 65536:
             return False
         with os.fdopen(fd, 'rb') as handle:
             fd = -1
-            data = handle.read(16385)
+            data = handle.read(65537)
     except OSError:
         return False
     finally:

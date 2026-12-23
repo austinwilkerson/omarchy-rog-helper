@@ -856,6 +856,307 @@ class Validation(unittest.TestCase):
    self.assertIn('Environment="HOME=', content)
    self.assertIn('ExecStart=/usr/bin/python3 -B "', content)
 
+ def test_unlock_lighting_initial_backup_failure_preserves_live_config(self):
+  import re, subprocess
+  scripts = Path(__file__).resolve().parents[1]/'scripts'
+  writer_raw = (scripts/'write-unlock-lighting').read_text()
+  installer = (scripts/'install-unlock-lighting.sh').read_text()
+  remover = (scripts/'remove-unlock-lighting.sh').read_text()
+  m_inst = re.search(r"<<'ROOT_INSTALL'\n(.*?)\nROOT_INSTALL\n", installer, re.S)
+  m_rem = re.search(r"<<'ROOT_REMOVE'\n(.*?)\nROOT_REMOVE\n", remover, re.S)
+  self.assertIsNotNone(m_inst)
+  self.assertIsNotNone(m_rem)
+  shas = {k: re.search(rf'{k}="([0-9a-f]{{64}})"', installer).group(1)
+          for k in ('expected_writer_sha256', 'expected_hook_sha256', 'expected_install_sha256', 'expected_conf_sha256')}
+
+  with tempfile.TemporaryDirectory() as tmp:
+   root = Path(tmp)
+   fake_bin = root/'fake-bin'
+   fake_bin.mkdir()
+   real_cp = subprocess.check_output(['which', 'cp'], text=True).strip()
+   # Fail cp when copying unlock-lighting into backup directory.
+   cp_wrap = fake_bin/'cp'
+   cp_wrap.write_text(
+    '#!/bin/bash\n'
+    'for a in "$@"; do\n'
+    '  case "$a" in *config.bak|*unlock-lighting.data) exit 1 ;; esac\n'
+    'done\n'
+    f'exec "{real_cp}" "$@"\n'
+   )
+   cp_wrap.chmod(0o755)
+   env = dict(os.environ, PATH=f'{fake_bin}:{os.environ.get("PATH", "")}')
+
+   for sub in ('run', 'boot', 'etc/rog-helper', 'usr/local/libexec', 'etc/initcpio/hooks', 'etc/initcpio/install', 'etc/mkinitcpio.conf.d', 'etc/systemd/system'):
+    (root/sub).mkdir(parents=True, exist_ok=True)
+   live_cfg = root/'etc/rog-helper/unlock-lighting'
+   live_cfg.write_text('high ff00aa\n')
+   live_cfg.chmod(0o644)
+
+   # 1) write-unlock-lighting must leave live config untouched when initial backup fails.
+   w = root/'writer'
+   w.write_text(
+    writer_raw
+    .replace('dir=/etc/rog-helper', f'dir={root}/etc/rog-helper')
+    .replace('boot_store=/var/lib/omarchy/boot', f'boot_store={root}/var/lib/omarchy/boot')
+    .replace('/run/rog-helper-write.XXXXXX', f'{root}/run/rog-helper-write.XXXXXX')
+    .replace('boot_roots=(/boot)', f'boot_roots=({root}/boot)')
+    .replace('/usr/bin/omarchy-boot-partitions', f'{root}/missing-partitions')
+    .replace('/usr/bin/omarchy-boot-rebuild', f'{root}/missing-rebuild')
+   )
+   w.chmod(0o755)
+   res = subprocess.run([str(w), 'low', '112233'], env=env, capture_output=True, text=True)
+   self.assertNotEqual(res.returncode, 0)
+   self.assertTrue(live_cfg.is_file())
+   self.assertEqual(live_cfg.read_text(), 'high ff00aa\n')
+
+   # 2) install-unlock-lighting.sh must leave live config untouched when initial backup fails.
+   inst_script = m_inst.group(1)
+   for orig, repl in [
+    ('/run/rog-helper-unlock.XXXXXX', f'{root}/run/rog-helper-unlock.XXXXXX'),
+    ('boot_store=/var/lib/omarchy/boot', f'boot_store={root}/var/lib/omarchy/boot'),
+    ('boot_roots=(/boot)', f'boot_roots=({root}/boot)'),
+    ('/usr/bin/omarchy-boot-partitions', f'{root}/missing-partitions'),
+    ('/usr/local/libexec', f'{root}/usr/local/libexec'),
+    ('/etc/initcpio', f'{root}/etc/initcpio'),
+    ('/etc/mkinitcpio.conf.d', f'{root}/etc/mkinitcpio.conf.d'),
+    ('/etc/rog-helper', f'{root}/etc/rog-helper'),
+    ('/etc/systemd/system', f'{root}/etc/systemd/system'),
+    ('/usr/bin/omarchy-boot-rebuild', f'{root}/missing-rebuild'),
+   ]:
+    inst_script = inst_script.replace(orig, repl)
+   res = subprocess.run(
+    ['bash', '-euo', 'pipefail', '-s', '--',
+     shas['expected_writer_sha256'], shas['expected_hook_sha256'],
+     shas['expected_install_sha256'], shas['expected_conf_sha256']],
+    input=inst_script, env=env, capture_output=True, text=True,
+   )
+   self.assertNotEqual(res.returncode, 0)
+   self.assertTrue(live_cfg.is_file())
+   self.assertEqual(live_cfg.read_text(), 'high ff00aa\n')
+
+   # 3) remove-unlock-lighting.sh must leave live config untouched when initial backup fails.
+   rem_script = m_rem.group(1)
+   for orig, repl in [
+    ('/run/rog-helper-remove.XXXXXX', f'{root}/run/rog-helper-remove.XXXXXX'),
+    ('boot_store=/var/lib/omarchy/boot', f'boot_store={root}/var/lib/omarchy/boot'),
+    ('boot_roots=(/boot)', f'boot_roots=({root}/boot)'),
+    ('/usr/bin/omarchy-boot-partitions', f'{root}/missing-partitions'),
+    ('/usr/local/libexec', f'{root}/usr/local/libexec'),
+    ('/etc/initcpio', f'{root}/etc/initcpio'),
+    ('/etc/mkinitcpio.conf.d', f'{root}/etc/mkinitcpio.conf.d'),
+    ('/etc/rog-helper', f'{root}/etc/rog-helper'),
+    ('/etc/systemd/system', f'{root}/etc/systemd/system'),
+    ('/usr/bin/omarchy-boot-rebuild', f'{root}/missing-rebuild'),
+   ]:
+    rem_script = rem_script.replace(orig, repl)
+   res = subprocess.run(['bash', '-euo', 'pipefail', '-s'], input=rem_script, env=env, capture_output=True, text=True)
+   self.assertNotEqual(res.returncode, 0)
+   self.assertTrue(live_cfg.is_file())
+   self.assertEqual(live_cfg.read_text(), 'high ff00aa\n')
+
+ def test_unlock_lighting_short_write_during_restore_never_truncates_live_boot_file(self):
+  import subprocess
+  scripts = Path(__file__).resolve().parents[1]/'scripts'
+  writer_raw = (scripts/'write-unlock-lighting').read_text()
+
+  with tempfile.TemporaryDirectory() as tmp:
+   root = Path(tmp)
+   fake_bin = root/'fake-bin'
+   fake_bin.mkdir()
+   real_cp = subprocess.check_output(['which', 'cp'], text=True).strip()
+   # Simulate a silent short write whenever copying into a staged restore temp file.
+   cp_wrap = fake_bin/'cp'
+   cp_wrap.write_text(
+    '#!/bin/bash\n'
+    'last="${!#}"\n'
+    'case "$last" in\n'
+    '  */.rog-helper-restore.*)\n'
+    '    printf "BAD" > "$last"\n'
+    '    exit 0\n'
+    '    ;;\n'
+    'esac\n'
+    f'exec "{real_cp}" "$@"\n'
+   )
+   cp_wrap.chmod(0o755)
+   env = dict(os.environ, PATH=f'{fake_bin}:{os.environ.get("PATH", "")}')
+
+   for sub in ('run', 'boot/EFI/Linux', 'etc/rog-helper'):
+    (root/sub).mkdir(parents=True, exist_ok=True)
+   live_cfg = root/'etc/rog-helper/unlock-lighting'
+   live_cfg.write_text('medium logo\n')
+   live_cfg.chmod(0o644)
+   esp_efi = root/'boot/EFI/Linux/omarchy_linux-omarchy.efi'
+   esp_efi.write_bytes(b'original-working-efi-payload')
+   fail_rebuild = root/'fail-rebuild'
+   fail_rebuild.write_text(
+    '#!/bin/bash\n'
+    f'printf "new-but-intact-efi-payload" > "{esp_efi}"\n'
+    'exit 1\n'
+   )
+   fail_rebuild.chmod(0o755)
+
+   w = root/'writer'
+   w.write_text(
+    writer_raw
+    .replace('dir=/etc/rog-helper', f'dir={root}/etc/rog-helper')
+    .replace('boot_store=/var/lib/omarchy/boot', f'boot_store={root}/var/lib/omarchy/boot')
+    .replace('/run/rog-helper-write.XXXXXX', f'{root}/run/rog-helper-write.XXXXXX')
+    .replace('boot_roots=(/boot)', f'boot_roots=({root}/boot)')
+    .replace('/usr/bin/omarchy-boot-partitions', f'{root}/missing-partitions')
+    .replace('/usr/bin/omarchy-boot-rebuild', str(fail_rebuild))
+   )
+   w.chmod(0o755)
+   res = subprocess.run([str(w), 'low', '112233'], env=env, capture_output=True, text=True)
+   self.assertNotEqual(res.returncode, 0)
+   # Short write was caught during staging; live EFI file was never truncated to "BAD".
+   self.assertEqual(esp_efi.read_bytes(), b'new-but-intact-efi-payload')
+   # No leftover staging files remain in /boot/EFI/Linux.
+   self.assertEqual(list((root/'boot/EFI/Linux').glob('.rog-helper-restore.*')), [])
+   # Recovery data is retained because verification failed.
+   self.assertIn('retaining recovery data', res.stderr)
+   retained = list((root/'run').glob('rog-helper-write.*'))
+   self.assertEqual(len(retained), 1)
+
+ def test_unlock_lighting_replacement_and_verification_failure_retain_recovery_data(self):
+  import subprocess
+  scripts = Path(__file__).resolve().parents[1]/'scripts'
+  writer_raw = (scripts/'write-unlock-lighting').read_text()
+
+  with tempfile.TemporaryDirectory() as tmp:
+   root = Path(tmp)
+   fake_bin = root/'fake-bin'
+   fake_bin.mkdir()
+   real_mv = subprocess.check_output(['which', 'mv'], text=True).strip()
+   # Fail atomic mv only when replacing the ESP EFI file from a staged restore file.
+   mv_wrap = fake_bin/'mv'
+   mv_wrap.write_text(
+    '#!/bin/bash\n'
+    'for a in "$@"; do\n'
+    '  case "$a" in */.rog-helper-restore.*) exit 1 ;; esac\n'
+    'done\n'
+    f'exec "{real_mv}" "$@"\n'
+   )
+   mv_wrap.chmod(0o755)
+   env = dict(os.environ, PATH=f'{fake_bin}:{os.environ.get("PATH", "")}')
+
+   for sub in ('run', 'boot/EFI/Linux', 'etc/rog-helper'):
+    (root/sub).mkdir(parents=True, exist_ok=True)
+   live_cfg = root/'etc/rog-helper/unlock-lighting'
+   live_cfg.write_text('medium logo\n')
+   live_cfg.chmod(0o644)
+   esp_efi = root/'boot/EFI/Linux/omarchy_linux-omarchy.efi'
+   esp_efi.write_bytes(b'prior-efi-bytes')
+   fail_rebuild = root/'fail-rebuild'
+   fail_rebuild.write_text(
+    '#!/bin/bash\n'
+    f'printf "changed-efi-bytes" > "{esp_efi}"\n'
+    'exit 1\n'
+   )
+   fail_rebuild.chmod(0o755)
+
+   w = root/'writer'
+   w.write_text(
+    writer_raw
+    .replace('dir=/etc/rog-helper', f'dir={root}/etc/rog-helper')
+    .replace('boot_store=/var/lib/omarchy/boot', f'boot_store={root}/var/lib/omarchy/boot')
+    .replace('/run/rog-helper-write.XXXXXX', f'{root}/run/rog-helper-write.XXXXXX')
+    .replace('boot_roots=(/boot)', f'boot_roots=({root}/boot)')
+    .replace('/usr/bin/omarchy-boot-partitions', f'{root}/missing-partitions')
+    .replace('/usr/bin/omarchy-boot-rebuild', str(fail_rebuild))
+   )
+   w.chmod(0o755)
+   res = subprocess.run([str(w), 'high', 'abcdef'], env=env, capture_output=True, text=True)
+   self.assertNotEqual(res.returncode, 0)
+   self.assertEqual(list((root/'boot/EFI/Linux').glob('.rog-helper-restore.*')), [])
+   self.assertIn('retaining recovery data', res.stderr)
+   self.assertEqual(len(list((root/'run').glob('rog-helper-write.*'))), 1)
+
+ def test_remove_unlock_lighting_rolls_back_and_succeeds_in_sandbox(self):
+  import re, subprocess
+  scripts = Path(__file__).resolve().parents[1]/'scripts'
+  remover = (scripts/'remove-unlock-lighting.sh').read_text()
+  m_rem = re.search(r"<<'ROOT_REMOVE'\n(.*?)\nROOT_REMOVE\n", remover, re.S)
+  self.assertIsNotNone(m_rem)
+
+  with tempfile.TemporaryDirectory() as tmp:
+   root = Path(tmp)
+   for sub in (
+    'run', 'boot/EFI/Linux', 'var/lib/omarchy/boot/images/linux-omarchy-old',
+    'var/lib/omarchy/boot/current', 'var/lib/omarchy/boot/published', 'var/lib/omarchy/boot/tmp',
+    'usr/local/libexec', 'etc/initcpio/hooks', 'etc/initcpio/install',
+    'etc/mkinitcpio.conf.d', 'etc/rog-helper', 'etc/systemd/system/z13-login-keyboard-light.service.d',
+   ):
+    (root/sub).mkdir(parents=True, exist_ok=True)
+   # Seed installed files + boot store + ESP.
+   cfg = root/'etc/rog-helper/unlock-lighting'
+   cfg.write_text('medium ff7700\n')
+   cfg.chmod(0o644)
+   hook = root/'etc/initcpio/hooks/rog-z13-keyboard'
+   hook.write_text('# hook\n')
+   hook.chmod(0o644)
+   writer_bin = root/'usr/local/libexec/rog-helper-write-unlock-lighting'
+   writer_bin.write_text('#!/bin/bash\n')
+   writer_bin.chmod(0o755)
+   old_img = root/'var/lib/omarchy/boot/images/linux-omarchy-old/initramfs.img'
+   old_img.write_bytes(b'prior-store-img')
+   cur_link = root/'var/lib/omarchy/boot/current/linux-omarchy'
+   cur_link.symlink_to('../images/linux-omarchy-old')
+   esp_efi = root/'boot/EFI/Linux/omarchy_linux-omarchy.efi'
+   esp_efi.write_bytes(b'prior-esp-efi')
+
+   fail_rebuild = root/'fail-rebuild'
+   fail_rebuild.write_text(
+    '#!/bin/bash\n'
+    f'mkdir -p "{root}/var/lib/omarchy/boot/images/linux-omarchy-new"\n'
+    f'printf "new-img" > "{root}/var/lib/omarchy/boot/images/linux-omarchy-new/initramfs.img"\n'
+    f'ln -sfn "../images/linux-omarchy-new" "{cur_link}"\n'
+    f'printf "mutated-esp" > "{esp_efi}"\n'
+    'exit 1\n'
+   )
+   fail_rebuild.chmod(0o755)
+
+   def make_sandbox(rebuild_bin):
+    s = m_rem.group(1)
+    for orig, repl in [
+     ('/run/rog-helper-remove.XXXXXX', f'{root}/run/rog-helper-remove.XXXXXX'),
+     ('boot_store=/var/lib/omarchy/boot', f'boot_store={root}/var/lib/omarchy/boot'),
+     ('boot_roots=(/boot)', f'boot_roots=({root}/boot)'),
+     ('/usr/bin/omarchy-boot-partitions', f'{root}/missing-partitions'),
+     ('/usr/bin/omarchy-boot-sync', f'{root}/missing-sync'),
+     ('/usr/local/libexec', f'{root}/usr/local/libexec'),
+     ('/etc/initcpio', f'{root}/etc/initcpio'),
+     ('/etc/mkinitcpio.conf.d', f'{root}/etc/mkinitcpio.conf.d'),
+     ('/etc/rog-helper', f'{root}/etc/rog-helper'),
+     ('/etc/systemd/system', f'{root}/etc/systemd/system'),
+     ('systemctl daemon-reload', 'true'),
+     ('/usr/bin/omarchy-boot-rebuild', str(rebuild_bin)),
+    ]:
+     s = s.replace(orig, repl)
+    return s
+
+   # 1) Failed rebuild during removal must restore all files, modes, boot store, and ESP.
+   res = subprocess.run(['bash', '-euo', 'pipefail', '-s'], input=make_sandbox(fail_rebuild), capture_output=True, text=True)
+   self.assertNotEqual(res.returncode, 0)
+   self.assertEqual(cfg.read_text(), 'medium ff7700\n')
+   self.assertEqual(hook.read_text(), '# hook\n')
+   self.assertEqual(writer_bin.stat().st_mode & 0o777, 0o755)
+   self.assertEqual(os.readlink(cur_link), '../images/linux-omarchy-old')
+   self.assertEqual(old_img.read_bytes(), b'prior-store-img')
+   self.assertEqual(esp_efi.read_bytes(), b'prior-esp-efi')
+   self.assertFalse((root/'var/lib/omarchy/boot/images/linux-omarchy-new').exists())
+   self.assertEqual(list((root/'run').glob('rog-helper-remove.*')), [])
+
+   # 2) Successful rebuild completes removal cleanly.
+   ok_rebuild = root/'ok-rebuild'
+   ok_rebuild.write_text('#!/bin/bash\nexit 0\n')
+   ok_rebuild.chmod(0o755)
+   res = subprocess.run(['bash', '-euo', 'pipefail', '-s'], input=make_sandbox(ok_rebuild), capture_output=True, text=True)
+   self.assertEqual(res.returncode, 0, res.stderr)
+   self.assertFalse(cfg.exists())
+   self.assertFalse(hook.exists())
+   self.assertFalse(writer_bin.exists())
+   self.assertEqual(list((root/'run').glob('rog-helper-remove.*')), [])
+
  def test_login_boot_and_restore_round_trip(self):
   with tempfile.TemporaryDirectory() as tmp:
    login_cfg = Path(tmp)/'login-lighting.json'

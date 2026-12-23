@@ -5,8 +5,12 @@ dir=/etc/rog-helper
 target="$dir/unlock-lighting"
 boot_store=/var/lib/omarchy/boot
 created_dir=0
-had_prev=0
-backup=""
+prev_state=untouched
+config_touched=0
+config_backup=""
+config_sha256=""
+config_size=""
+config_mode=""
 tmp=""
 committed=0
 boot_rebuild_started=0
@@ -22,6 +26,48 @@ boot_roots=()
 
 backup_key() {
   printf '%s' "$1" | tr '/' '_'
+}
+
+verify_file_integrity() {
+  local file="$1" expected_sha256="$2" expected_size="$3" expected_mode="$4" check_mode="$5"
+  local actual_size actual_sha256 actual_mode
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  actual_size="$(stat -c '%s' -- "$file" 2>/dev/null)" || return 1
+  [[ "$actual_size" == "$expected_size" ]] || return 1
+  actual_sha256="$(sha256sum -- "$file" 2>/dev/null | awk '{print $1}')" || return 1
+  [[ "$actual_sha256" == "$expected_sha256" ]] || return 1
+  if [[ "$check_mode" == "1" && -n "$expected_mode" ]]; then
+    actual_mode="$(stat -c '%a' -- "$file" 2>/dev/null)" || return 1
+    [[ "$actual_mode" == "$expected_mode" ]] || return 1
+  fi
+  return 0
+}
+
+stage_and_replace_file() {
+  local src="$1" dest="$2" expected_sha256="$3" expected_size="$4" expected_mode="$5" check_mode="$6"
+  local dest_dir stage_file
+  verify_file_integrity "$src" "$expected_sha256" "$expected_size" "" 0 || return 1
+  dest_dir="$(dirname -- "$dest")"
+  mkdir -p -- "$dest_dir" 2>/dev/null || return 1
+  stage_file="$(mktemp "$dest_dir/.rog-helper-restore.XXXXXX" 2>/dev/null)" || return 1
+  if ! cp -p -- "$src" "$stage_file" 2>/dev/null; then
+    rm -f -- "$stage_file" 2>/dev/null || true
+    return 1
+  fi
+  if [[ "$check_mode" == "1" && -n "$expected_mode" ]]; then
+    chmod "$expected_mode" -- "$stage_file" 2>/dev/null || true
+  fi
+  if ! verify_file_integrity "$stage_file" "$expected_sha256" "$expected_size" "$expected_mode" "$check_mode"; then
+    rm -f -- "$stage_file" 2>/dev/null || true
+    return 1
+  fi
+  sync -f "$stage_file" 2>/dev/null || true
+  if ! mv -f -- "$stage_file" "$dest" 2>/dev/null; then
+    rm -f -- "$stage_file" 2>/dev/null || true
+    return 1
+  fi
+  sync -f "$dest_dir" 2>/dev/null || true
+  verify_file_integrity "$dest" "$expected_sha256" "$expected_size" "$expected_mode" "$check_mode"
 }
 
 resolve_boot_roots() {
@@ -57,8 +103,23 @@ verify_dir_matches_manifest() {
   [[ "$current" == "$(cat "$manifest")" ]]
 }
 
+snapshot_single_file() {
+  local path="$1" manifest="$2"
+  local key sha size mode
+  key="$(backup_key "$path")"
+  sha="$(sha256sum -- "$path" | awk '{print $1}')"
+  size="$(stat -c '%s' -- "$path")"
+  mode="$(stat -c '%a' -- "$path")"
+  cp -p -- "$path" "$boot_backup_dir/$key.data"
+  verify_file_integrity "$boot_backup_dir/$key.data" "$sha" "$size" "" 0 || return 1
+  printf '%s\n' "$sha" > "$boot_backup_dir/$key.sha256"
+  printf '%s\n' "$size" > "$boot_backup_dir/$key.size"
+  printf '%s\n' "$mode" > "$boot_backup_dir/$key.mode"
+  printf '%s\n' "$path" >> "$manifest"
+}
+
 snapshot_boot_artifacts() {
-  local nullglob_was_set=0 bdir path key prev_target prev_name prev_img_dir
+  local nullglob_was_set=0 bdir path prev_target prev_name prev_img_dir
   shopt -q nullglob && nullglob_was_set=1
   shopt -s nullglob
   resolve_boot_roots
@@ -82,18 +143,17 @@ snapshot_boot_artifacts() {
           store_bak_dir="$(mktemp -d "$boot_store/tmp/rog-helper-bak.XXXXXX")"
           chmod 700 "$store_bak_dir"
           cp -a --reflink=auto -- "$prev_img_dir" "$store_bak_dir/prev-image"
+          verify_dir_matches_manifest "$store_bak_dir/prev-image" "$boot_backup_dir/store-prev-image.sha256" || return 1
         else
           cp -a --reflink=auto -- "$prev_img_dir" "$boot_backup_dir/prev-image"
+          verify_dir_matches_manifest "$boot_backup_dir/prev-image" "$boot_backup_dir/store-prev-image.sha256" || return 1
         fi
       fi
     fi
     : > "$boot_backup_dir/store-published.manifest"
     for path in "$boot_store"/published/*linux-omarchy*; do
       [[ -f "$path" && ! -L "$path" ]] || continue
-      key="$(backup_key "$path")"
-      cp -p -- "$path" "$boot_backup_dir/$key.data"
-      sha256sum "$path" | awk '{print $1}' > "$boot_backup_dir/$key.sha256"
-      printf '%s\n' "$path" >> "$boot_backup_dir/store-published.manifest"
+      snapshot_single_file "$path" "$boot_backup_dir/store-published.manifest"
     done
   fi
 
@@ -105,17 +165,14 @@ snapshot_boot_artifacts() {
       "$bdir"/EFI/Linux/*linux-omarchy*.efi \
       "$bdir"/loader/entries/*linux-omarchy*.conf; do
       [[ -f "$path" && ! -L "$path" ]] || continue
-      key="$(backup_key "$path")"
-      cp -p -- "$path" "$boot_backup_dir/$key.data"
-      sha256sum "$path" | awk '{print $1}' > "$boot_backup_dir/$key.sha256"
-      printf '%s\n' "$path" >> "$boot_backup_dir/boot-files.manifest"
+      snapshot_single_file "$path" "$boot_backup_dir/boot-files.manifest"
     done
   done
   [[ $nullglob_was_set -eq 1 ]] || shopt -u nullglob
 }
 
 verify_boot_state() {
-  local prev_target prev_name path key expected actual
+  local prev_target prev_name path key expected expected_size expected_mode
   if [[ $store_present -eq 1 ]]; then
     [[ -d "$boot_store" ]] || return 1
     if [[ -f "$boot_backup_dir/store-current.target" ]]; then
@@ -134,10 +191,11 @@ verify_boot_state() {
       while IFS= read -r path; do
         [[ -n "$path" ]] || continue
         key="$(backup_key "$path")"
-        [[ -f "$path" && -f "$boot_backup_dir/$key.sha256" ]] || return 1
+        [[ -f "$boot_backup_dir/$key.sha256" && -f "$boot_backup_dir/$key.size" && -f "$boot_backup_dir/$key.mode" ]] || return 1
         expected="$(cat "$boot_backup_dir/$key.sha256")"
-        actual="$(sha256sum "$path" 2>/dev/null | awk '{print $1}')"
-        [[ "$actual" == "$expected" ]] || return 1
+        expected_size="$(cat "$boot_backup_dir/$key.size")"
+        expected_mode="$(cat "$boot_backup_dir/$key.mode")"
+        verify_file_integrity "$path" "$expected" "$expected_size" "$expected_mode" 1 || return 1
       done < "$boot_backup_dir/store-published.manifest"
     fi
   fi
@@ -145,18 +203,18 @@ verify_boot_state() {
     while IFS= read -r path; do
       [[ -n "$path" ]] || continue
       key="$(backup_key "$path")"
-      [[ -f "$path" && -f "$boot_backup_dir/$key.sha256" ]] || return 1
+      [[ -f "$boot_backup_dir/$key.sha256" && -f "$boot_backup_dir/$key.size" ]] || return 1
       expected="$(cat "$boot_backup_dir/$key.sha256")"
-      actual="$(sha256sum "$path" 2>/dev/null | awk '{print $1}')"
-      [[ "$actual" == "$expected" ]] || return 1
+      expected_size="$(cat "$boot_backup_dir/$key.size")"
+      verify_file_integrity "$path" "$expected" "$expected_size" "" 0 || return 1
     done < "$boot_backup_dir/boot-files.manifest"
   fi
   return 0
 }
 
 restore_boot_artifacts() {
-  local nullglob_was_set=0 bdir path key tmp_restore prev_target prev_name prev_backup img_name
-  local stage_dir displaced_dir image_ok=1 store_ok=1 files_ok=1 expected actual
+  local nullglob_was_set=0 bdir path key prev_target prev_name prev_backup img_name
+  local stage_dir displaced_dir image_ok=1 store_ok=1 files_ok=1 expected expected_size expected_mode
   boot_restore_verified=0
   shopt -q nullglob && nullglob_was_set=1
   shopt -s nullglob
@@ -241,7 +299,6 @@ restore_boot_artifacts() {
         [[ ! -e "$boot_store/current/linux-omarchy" && ! -L "$boot_store/current/linux-omarchy" ]] || store_ok=0
       fi
 
-      # Only prune newly created images and published keys once prior image + symlink are verified.
       if [[ $store_ok -eq 1 && -f "$boot_backup_dir/store-images.manifest" ]]; then
         for path in "$boot_store"/images/linux-omarchy-*; do
           [[ -d "$path" && ! -L "$path" ]] || continue
@@ -256,11 +313,13 @@ restore_boot_artifacts() {
         while IFS= read -r path; do
           [[ -n "$path" ]] || continue
           key="$(backup_key "$path")"
-          if [[ -f "$boot_backup_dir/$key.data" && -f "$boot_backup_dir/$key.sha256" ]]; then
-            cp -p -- "$boot_backup_dir/$key.data" "$path" 2>/dev/null || true
+          if [[ -f "$boot_backup_dir/$key.data" && -f "$boot_backup_dir/$key.sha256" && -f "$boot_backup_dir/$key.size" && -f "$boot_backup_dir/$key.mode" ]]; then
             expected="$(cat "$boot_backup_dir/$key.sha256")"
-            actual="$(sha256sum "$path" 2>/dev/null | awk '{print $1}')"
-            [[ "$actual" == "$expected" ]] || store_ok=0
+            expected_size="$(cat "$boot_backup_dir/$key.size")"
+            expected_mode="$(cat "$boot_backup_dir/$key.mode")"
+            if ! verify_file_integrity "$path" "$expected" "$expected_size" "$expected_mode" 1; then
+              stage_and_replace_file "$boot_backup_dir/$key.data" "$path" "$expected" "$expected_size" "$expected_mode" 1 || store_ok=0
+            fi
           else
             store_ok=0
           fi
@@ -281,21 +340,18 @@ restore_boot_artifacts() {
     while IFS= read -r path; do
       [[ -n "$path" ]] || continue
       key="$(backup_key "$path")"
-      if [[ -f "$boot_backup_dir/$key.data" && -f "$boot_backup_dir/$key.sha256" ]]; then
-        tmp_restore="${path}.rog-helper-restore.$$"
-        if cp -p -- "$boot_backup_dir/$key.data" "$tmp_restore" 2>/dev/null; then
-          mv -f -- "$tmp_restore" "$path" 2>/dev/null || rm -f -- "$tmp_restore" 2>/dev/null || true
-        else
-          cp -p -- "$boot_backup_dir/$key.data" "$path" 2>/dev/null || true
-        fi
+      if [[ -f "$boot_backup_dir/$key.data" && -f "$boot_backup_dir/$key.sha256" && -f "$boot_backup_dir/$key.size" ]]; then
         expected="$(cat "$boot_backup_dir/$key.sha256")"
-        actual="$(sha256sum "$path" 2>/dev/null | awk '{print $1}')"
-        [[ "$actual" == "$expected" ]] || files_ok=0
+        expected_size="$(cat "$boot_backup_dir/$key.size")"
+        expected_mode=""
+        [[ -f "$boot_backup_dir/$key.mode" ]] && expected_mode="$(cat "$boot_backup_dir/$key.mode")"
+        if ! verify_file_integrity "$path" "$expected" "$expected_size" "" 0; then
+          stage_and_replace_file "$boot_backup_dir/$key.data" "$path" "$expected" "$expected_size" "$expected_mode" 0 || files_ok=0
+        fi
       else
         files_ok=0
       fi
     done < "$boot_backup_dir/boot-files.manifest"
-    # Only remove newly created $BOOT artifacts after all pre-existing files & boot store are verified.
     if [[ $store_ok -eq 1 && $files_ok -eq 1 ]]; then
       for bdir in "${boot_roots[@]}"; do
         [[ -d "$bdir" ]] || continue
@@ -322,52 +378,29 @@ restore_boot_artifacts() {
   [[ $boot_restore_verified -eq 1 ]]
 }
 
-if [[ ! -d "$dir" ]]; then
-  install -d -m 755 "$dir"
-  created_dir=1
-fi
-cleanup() {
-  rm -f -- "$tmp"
-  if [[ $committed -eq 1 ]]; then
-    rm -f -- "$backup"
-    [[ -z "$store_bak_dir" ]] || rm -rf -- "$store_bak_dir"
-    rm -rf -- "$work_dir"
-    return 0
-  fi
-  if [[ $boot_rebuild_started -eq 1 ]]; then
-    rollback
-  else
-    restore_config
-  fi
-  if [[ $config_restore_verified -eq 1 && ($boot_rebuild_started -eq 0 || $boot_restore_verified -eq 1) ]]; then
-    rm -f -- "$backup"
-    [[ -z "$store_bak_dir" ]] || rm -rf -- "$store_bak_dir"
-    rm -rf -- "$work_dir"
-  else
-    # Persist ESP/boot metadata beside the btrfs store backup when available and retain all recovery data.
-    if [[ -n "$store_bak_dir" && -d "$store_bak_dir" && -d "$boot_backup_dir" ]]; then
-      cp -a -- "$boot_backup_dir" "$store_bak_dir/boot-backup" 2>/dev/null || true
-    fi
-    echo "rog-helper: rollback verification incomplete; retaining recovery data at ${store_bak_dir:-$work_dir} (work_dir=$work_dir)." >&2
-  fi
-}
 restore_config() {
   config_restore_verified=0
-  if [[ $had_prev -eq 1 && -n "$backup" && -f "$backup" ]]; then
-    if cp -p -- "$backup" "$target" 2>/dev/null; then
-      sync -f "$dir" 2>/dev/null || true
-      if cmp -s -- "$backup" "$target" 2>/dev/null; then
-        config_restore_verified=1
-      fi
+  if [[ $config_touched -eq 0 ]]; then
+    if [[ $created_dir -eq 1 ]]; then
+      rmdir -- "$dir" 2>/dev/null || true
     fi
-  else
+    config_restore_verified=1
+    return 0
+  fi
+  if [[ "$prev_state" == "present" ]]; then
+    if [[ -n "$config_backup" ]] && \
+       stage_and_replace_file "$config_backup" "$target" "$config_sha256" "$config_size" "$config_mode" 1; then
+      config_restore_verified=1
+    fi
+  elif [[ "$prev_state" == "absent" ]]; then
     rm -f -- "$target" 2>/dev/null || true
     if [[ $created_dir -eq 1 ]]; then
       rmdir -- "$dir" 2>/dev/null || true
     fi
-    [[ ! -e "$target" ]] && config_restore_verified=1
+    [[ ! -e "$target" && ! -L "$target" ]] && config_restore_verified=1
   fi
 }
+
 rollback() {
   restore_config
   restore_boot_artifacts || true
@@ -381,16 +414,55 @@ rollback() {
     fi
   fi
 }
+
+cleanup() {
+  rm -f -- "$tmp"
+  if [[ $committed -eq 1 ]]; then
+    [[ -z "$store_bak_dir" ]] || rm -rf -- "$store_bak_dir"
+    rm -rf -- "$work_dir"
+    return 0
+  fi
+  if [[ $boot_rebuild_started -eq 1 ]]; then
+    rollback
+  else
+    restore_config
+  fi
+  if [[ $config_restore_verified -eq 1 && ($boot_rebuild_started -eq 0 || $boot_restore_verified -eq 1) ]]; then
+    [[ -z "$store_bak_dir" ]] || rm -rf -- "$store_bak_dir"
+    rm -rf -- "$work_dir"
+  else
+    if [[ -n "$store_bak_dir" && -d "$store_bak_dir" && -d "$boot_backup_dir" ]]; then
+      cp -a -- "$boot_backup_dir" "$store_bak_dir/boot-backup" 2>/dev/null || true
+      [[ -n "$config_backup" && -f "$config_backup" ]] && cp -p -- "$config_backup" "$store_bak_dir/config.bak" 2>/dev/null || true
+    fi
+    echo "rog-helper: rollback verification incomplete; retaining recovery data at ${store_bak_dir:-$work_dir} (work_dir=$work_dir)." >&2
+  fi
+}
 trap cleanup EXIT
-if [[ -f "$target" ]]; then
-  backup=$(mktemp "$dir/.rog-keyboard-bak.XXXXXX")
-  cp -p -- "$target" "$backup"
-  had_prev=1
+
+if [[ ! -d "$dir" ]]; then
+  install -d -m 755 "$dir"
+  created_dir=1
+fi
+if [[ -f "$target" && ! -L "$target" ]]; then
+  config_sha256="$(sha256sum -- "$target" | awk '{print $1}')"
+  config_size="$(stat -c '%s' -- "$target")"
+  config_mode="$(stat -c '%a' -- "$target")"
+  config_backup="$work_dir/config.bak"
+  cp -p -- "$target" "$config_backup"
+  verify_file_integrity "$config_backup" "$config_sha256" "$config_size" "$config_mode" 1
+  prev_state=present
+elif [[ ! -e "$target" && ! -L "$target" ]]; then
+  prev_state=absent
+else
+  echo "rog-helper: refusing to modify non-regular unlock-lighting config at $target." >&2
+  exit 1
 fi
 snapshot_boot_artifacts
-tmp=$(mktemp "$dir/.rog-keyboard.XXXXXX")
+tmp="$(mktemp "$dir/.rog-keyboard.XXXXXX")"
 printf '%s %s\n' "$1" "$2" > "$tmp"
 chmod 0644 "$tmp"
+config_touched=1
 mv -f -- "$tmp" "$target"
 tmp=""
 sync -f "$dir"
