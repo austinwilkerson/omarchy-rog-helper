@@ -17,6 +17,7 @@ import sys
 import time
 from pathlib import Path
 import fnlock
+import helper_update
 import power_state
 
 DEST = 'xyz.ljones.Asusd'
@@ -370,7 +371,7 @@ def charge_limit_available():
 LOGIN_SETTINGS = STATE_DIR / 'login-lighting.json'
 LOGIN_RESTORE = STATE_DIR / 'login-lighting-restore.json'
 UNLOCK_LIGHTING_WRITER = Path('/usr/local/libexec/rog-helper-write-unlock-lighting')
-UNLOCK_LIGHTING_WRITER_SHA256 = 'd5a5d453b89e352ad8d77818ef205897a36e939261a57e7803171c142e9ea662'
+UNLOCK_LIGHTING_WRITER_SHA256 = helper_update.CURRENT
 
 
 def verify_unlock_lighting_writer(path=None, require_root=True):
@@ -445,7 +446,8 @@ def login_lighting():
     palette = read('/var/lib/omarchy/login/colors') or ''
     accent = re.search(r'^accent=(#[0-9a-fA-F]{6})$', palette, re.M)
     settings['logo'] = accent[1].lower() if accent else '#a8cd76'
-    settings['unlockHelperInstalled'] = verify_unlock_lighting_writer()
+    settings['unlockHelperStatus'] = helper_update.status()
+    settings['unlockHelperInstalled'] = settings['unlockHelperStatus'] == 'current'
     settings['unlockApplied'] = unlock_lighting_applied()
     return settings
 
@@ -551,6 +553,8 @@ def login_lighting_action(kind, values):
 
 def action(args):
     kind,*values=args
+    if kind == 'login-update-helper' and not values:
+        return helper_update.update()
     if (kind == 'login-setting' and len(values) == 2) or (kind in ('login-test', 'login-boot', 'login-restore', 'login-sync-unlock') and not values):
         return login_lighting_action(kind, values)
     if kind=='fnlock' and len(values)==1:

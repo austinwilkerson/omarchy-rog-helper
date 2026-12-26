@@ -168,3 +168,10 @@ Read-only checks found battery power, full and design capacity, and the three
 firmware power limits. The live one-shot test started at an 80% charge cap,
 raised it to 100% with AC connected, and verified that asusd 6.5.0 restored
 80% after the owner unplugged the charger.
+
+## 0.4.8 — system helper update
+
+- 48 Python tests pass on an ASUS ROG Flow Z13 GZ302EA and a second Omarchy system.
+- The isolated Quickshell check exercises the Login update button with a fixture backend and checks the subsequent status refresh.
+- On the Z13, the installed writer reported current. In a private mount namespace, the installer program replaced a root-owned 0.4.5 copy with the pinned writer (root:root, 0755) and retained the old SHA-256 in the backup. No live boot files were modified.
+- Cancellation and failed verification use test doubles or fault injection. The interactive Polkit prompt was not exercised end to end.

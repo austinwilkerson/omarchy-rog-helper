@@ -330,7 +330,7 @@ class Validation(unittest.TestCase):
    with (mock.patch.object(backend, 'LOGIN_SETTINGS', login_cfg),
          mock.patch.object(backend, 'UNLOCK_LIGHTING_CONFIG', unlock_cfg),
          mock.patch.object(backend, 'UNLOCK_LIGHTING_WRITER', writer),
-         mock.patch.object(backend, 'verify_unlock_lighting_writer', side_effect=lambda p=None: backend.verify_unlock_lighting_writer.__wrapped__(p, require_root=False) if hasattr(backend.verify_unlock_lighting_writer, '__wrapped__') else True),
+         mock.patch.object(backend.helper_update, 'status', return_value='current'),
          mock.patch.object(backend, 'keyboard_theme_lock', lambda: contextlib.nullcontext())):
     info = backend.login_lighting()
     self.assertEqual((info['brightness'], info['mode'], info['custom']), ('2', 'desktop', '#ffffff'))

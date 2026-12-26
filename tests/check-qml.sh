@@ -9,6 +9,8 @@ ln -s "$shell_dir/Commons" "$check_dir/Commons"
 ln -s "$shell_dir/Ui" "$check_dir/Ui"
 mkdir -p "$check_dir/Plugin"
 cp "$plugin_dir/Panel.qml" "$plugin_dir/PowerService.qml" "$plugin_dir/ColorPicker.qml" "$plugin_dir/LedColorControl.qml" "$check_dir/Plugin/"
+# Expose the actual button in the disposable QML fixture only.
+sed -i '/^    id: root$/a\    function clickHelperUpdate() { updateHelperButton.clicked() }' "$check_dir/Plugin/Panel.qml"
 cp -r "$plugin_dir/i18n" "$check_dir/Plugin/"
 cat > "$check_dir/Plugin/backend.py" <<'PY'
 import json
@@ -22,7 +24,7 @@ if sys.argv[1] == "status":
         time.sleep(.25)
     print(json.dumps({"devices": [], "batteries": [], "power": {"profiles": []},
                       "value": state.read_text() if state.exists() else "old"}))
-elif sys.argv[1] == "apply":
+elif sys.argv[1] == "login-update-helper":
     state.write_text("new")
     print(json.dumps({"ok": True, "message": "Fixture applied"}))
 else:
@@ -70,13 +72,16 @@ ShellRoot {
         running: true
         onTriggered: {
             if (step === 0) {
+                panel.report = Object.assign({}, panel.report, {loginLighting: {unlockHelperStatus: "outdated"}})
+                if (!panel.helperUpdateAvailable) throw new Error("Missing helper update action")
                 panel.refresh()
-                panel.act(["apply"])
+                panel.clickHelperUpdate()
                 panel.act(["duplicate"])
                 if (!panel.busy || panel.requestPhase !== "reading") throw new Error("Action was not queued")
                 step++
             } else if (!panel.busy && panel.requestPhase === "idle") {
                 if (step === 1) {
+                    if (panel.helperUpdateAvailable) throw new Error("Stale update action after refresh")
                     if (panel.report.value !== "new" || panel.notice !== "Fixture applied" || panel.error)
                         throw new Error("Write did not get a fresh, successful readback: " + panel.error)
                     panel.act(["fail"])

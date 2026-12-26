@@ -92,6 +92,9 @@
   "loginApplyUnlock": "Apply at disk unlock",
   "loginUnlockUpToDate": "Disk unlock matches this selection (%1 · %2).",
   "loginUnlockPending": "Not yet saved to the boot image (disk unlock currently uses %1 · %2). Click Apply at disk unlock to update startup.",
+  "loginUpdateHelper": "Update System Helper",
+  "loginHelperOutdated": "Disk unlock lighting needs a helper update. Administrator approval is required. Your boot image stays unchanged.",
+  "loginHelperReview": "The helper or boot files differ from this release. Review the disk unlock setup in the README before reinstalling.",
   "loginUnlockHelperMissing": "Optional setup is required for disk unlock lighting. Run scripts/install-unlock-lighting.sh from the installed ROG Helper folder.",
   "loginFooter": "Preview tests live on the keyboard for 3s. Apply at disk unlock saves this selection into the boot image."
 }

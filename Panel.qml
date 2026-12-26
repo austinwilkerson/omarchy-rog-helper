@@ -25,6 +25,7 @@ Panel {
     readonly property string notice: noticeText || (noticeKey ? strings.t(noticeKey) : "")
     property int zone: 0
     property string page: "Lights"
+    readonly property bool helperUpdateAvailable: report.loginLighting?.unlockHelperStatus === "outdated"
     property string requestPhase: "idle"
     property var pendingAction: null
     readonly property bool busy: pendingAction !== null || requestPhase === "applying" || requestPhase === "confirming"
@@ -64,7 +65,7 @@ Panel {
 
     function request(phase, args) {
         requestPhase = phase
-        backend.command = ["timeout", "--kill-after=1s", args[0] === "login-sync-unlock" ? "250s" : "20s", "python3", "-B", decodeURIComponent(String(Qt.resolvedUrl("backend.py")).replace(/^file:\/\//, ""))].concat(args)
+        backend.command = ["timeout", "--kill-after=1s", ["login-sync-unlock", "login-update-helper"].includes(args[0]) ? "250s" : "20s", "python3", "-B", decodeURIComponent(String(Qt.resolvedUrl("backend.py")).replace(/^file:\/\//, ""))].concat(args)
         backend.running = true
     }
     function refresh() {
@@ -324,6 +325,12 @@ Panel {
                             && unlockApplied.brightness === activeBrightness
                             && (activeBrightness === "0" || unlockApplied.color === targetUnlockColor)
                         Section { text: strings.t("sectionLoginLighting") }
+                        Controls.Button {
+                            id: updateHelperButton
+                            visible: root.helperUpdateAvailable
+                            text: strings.t("loginUpdateHelper")
+                            onClicked: root.act(["login-update-helper"])
+                        }
                         Choices {
                             width: parent.width
                             options: [0, 1, 2, 3].map(n => ({value: String(n), label: root.brightnessLabel(n)}))
@@ -374,6 +381,10 @@ Panel {
                             wrapMode: Text.WordWrap
                             opacity: 0.7
                             text: {
+                                if (loginSection.lighting.unlockHelperStatus === "outdated")
+                                    return strings.t("loginHelperOutdated")
+                                if (loginSection.lighting.unlockHelperStatus === "review")
+                                    return strings.t("loginHelperReview")
                                 if (loginSection.lighting.unlockHelperInstalled === false)
                                     return strings.t("loginUnlockHelperMissing")
                                 if (loginSection.unlockApplied) {

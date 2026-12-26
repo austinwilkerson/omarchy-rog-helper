@@ -257,3 +257,24 @@ Add it to `~/.config/hypr/input.lua`, then run `hyprctl reload` and
 provided by that device; normal keyboard input uses separate devices. ROG
 Helper's optional button listener can still handle the side button while this
 override is active. If you already use the workaround, keep it enabled.
+
+## Updating the disk unlock lighting helper
+
+Starting with 0.4.8, open **ROG Helper → Login** after a plugin update.
+If a recognized older writer is installed and the boot components still match,
+choose **Update System Helper** and approve the administrator prompt.
+The panel checks again after the update. Cancelling leaves the old writer in place.
+
+This action replaces only `/usr/local/libexec/rog-helper-write-unlock-lighting`.
+It verifies the bundled writer against the release checksum, stages it on the
+same filesystem, retains the previous version as
+`/usr/local/libexec/.rog-helper-write-unlock-lighting.previous`, and restores it
+if final verification fails. It does not change your lighting selection, rebuild
+a boot image, run a background service or download code. Only install plugin
+releases you trust. The hashes check consistency within the release.
+
+First-time installation remains optional. If a helper is missing, or the panel
+asks for manual review, check the installed files before using
+`scripts/install-unlock-lighting.sh`. That full installer is for the supported
+Flow Z13 GZ302EA and can rebuild boot images. Never use the update button to
+try to repair unrelated boot changes.
